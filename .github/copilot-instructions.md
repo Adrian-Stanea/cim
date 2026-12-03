@@ -13,7 +13,6 @@ Two composition features let manifests avoid duplication:
 ## Project and directory Structure
 .
 ├── README.md     : cim README file
-├── completions   : Bash completions
 ├── dsdk-cli      : The main CLI tool
 │   └── src       : Source code for the CLI tool
 ├── dsdk-vscode   : VSCode extension for the SDK tool
@@ -41,6 +40,7 @@ Two composition features let manifests avoid duplication:
 - Legacy location `$HOME/devel/sdk-manager-manifests` is also checked automatically for backward compatibility
 - Our remote location is at: `https://github.com/joabech/cim-manifests`
 - cim can point to any other location via the `cim init --source <path-or-url>` option.
+- A source repo can host its own manifests: a root `.cim.yml` (`members:` directory globs and/or a `targets:` map of name -> repo-relative `sdk.yml`) replaces the `targets/` lookup, and `--manifest-path` (`-M`) overrides it. `discover_targets()`/`ManifestSelection` in `manifest_index.rs` are the single source of truth for `list-targets`, `init` and `extends:` base lookup; the `targets/` layout is `members: ["targets/*"]`.
 
 ## Workspace structure
 - `.workspace`: Workspace marker file created by init command for automatic workspace detection.
@@ -122,6 +122,17 @@ the derived target's own new entries, via `combine_with_own()`; a
 name/dest collision is a hard error) → **modify** (against the
 combined result). `merge_variables()` follows the same idea for the
 `variables:` map (own upserts base, then overlay `remove:`/`set:`).
+
+Scalar sections (`build`/`test`/`clean`/`flash`/`help`/`build_folder`/
+`direnv`/`phases`) are whole-value overrides, with two exceptions:
+`merge_makefile_include()` merges `files:`/`exclude:` additively, and
+`merge_envsetup()` merges `envsetup:`'s `depends_on` additively (base
+first, duplicates skipped; `commands` replace the base's only when the
+derived target has its own). Before the merge,
+`strip_removed_install_refs()` drops the base's `install-<name>`
+references (phase `depends_on`, gits' `build_depends_on`) to steps
+removed with `install: remove:`, unless the derived target redefines a
+step with that name.
 
 `overlay::compute_owned_entries()` determines, per section, which
 entry names belong to the derived target (either added directly in

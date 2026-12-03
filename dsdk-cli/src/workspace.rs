@@ -9,6 +9,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::manifest_index::{resolve_manifest_path, ManifestSelection};
 use crate::{config, git_operations, messages};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -167,9 +168,12 @@ pub struct WorkspaceMarker {
     pub cim_commit: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_mirror: Option<bool>,
-    /// Directory containing the original config file (for resolving relative copy_files paths)
+    /// Source repository URL/path or local manifest directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_source_dir: Option<String>,
+    /// Manifest path relative to its source repository, when one was used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
     /// Regex pattern used to filter repositories during init (--match option)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub match_pattern: Option<String>,
@@ -181,6 +185,12 @@ pub struct WorkspaceMarker {
     /// during init (--exclude-group option)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exclude_groups: Option<String>,
+    /// Whether `.python-version` is generated and owned by CIM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version_file_managed: Option<bool>,
+    /// Whether `.envrc` is generated and owned by CIM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv_file_managed: Option<bool>,
 }
 
 /// Find the workspace root by walking up directories looking for .workspace marker
@@ -210,7 +220,10 @@ pub struct CreateWorkspaceMarkerParams<'a> {
     pub original_identifier: Option<&'a str>,
     pub target_version: Option<&'a str>,
     pub skip_mirror: bool,
-    pub source_url: Option<&'a str>,
+    /// Source repository URL/path, when the manifest was resolved from one.
+    pub source_path: Option<&'a str>,
+    /// Selected sdk.yml path relative to its source repository.
+    pub manifest_path: Option<&'a Path>,
     pub match_pattern: Option<&'a str>,
     pub include_group: Option<&'a str>,
     pub exclude_group: Option<&'a str>,
@@ -250,14 +263,19 @@ pub fn create_workspace_marker(
     };
 
     // Get the source directory of the original config file
-    let config_source_dir = if let Some(url) = params.source_url {
-        // For remote git sources, store the URL so sync-copy-files can re-clone
-        Some(url.to_string())
-    } else {
-        params
+    let config_source_dir = match params.source_path {
+        Some(source_path) if is_git_source(source_path) => Some(source_path.to_string()),
+        Some(source_path) => Some(
+            std::path::absolute(source_path)?
+                .to_string_lossy()
+                .to_string(),
+        ),
+        None => params
             .original_config_path
             .parent()
-            .map(|p| p.to_string_lossy().to_string())
+            .map(std::path::absolute)
+            .transpose()?
+            .map(|path| path.to_string_lossy().to_string()),
     };
 
     let marker_path = params.workspace_path.join(WORKSPACE_MARKER_FILE);
@@ -278,9 +296,14 @@ pub fn create_workspace_marker(
         cim_commit,
         no_mirror: if params.skip_mirror { Some(true) } else { None },
         config_source_dir,
+        manifest_path: params
+            .manifest_path
+            .map(|path| path.to_string_lossy().to_string()),
         match_pattern: params.match_pattern.map(|s| s.to_string()),
         include_groups: params.include_group.map(|s| s.to_string()),
         exclude_groups: params.exclude_group.map(|s| s.to_string()),
+        python_version_file_managed: None,
+        direnv_file_managed: None,
     };
 
     fs::write(&marker_path, noyalib::to_string(&marker)?)?;
@@ -322,6 +345,36 @@ pub fn update_workspace_marker_groups(
     Ok(())
 }
 
+/// Record that CIM generated `.envrc`, so later updates may safely refresh it
+/// when interpreter policy changes.
+pub fn mark_direnv_file_managed(workspace_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let marker_path = workspace_path.join(WORKSPACE_MARKER_FILE);
+    let content = fs::read_to_string(&marker_path)?;
+    let mut marker: WorkspaceMarker = noyalib::from_str(&content)?;
+    marker.direnv_file_managed = Some(true);
+    fs::write(&marker_path, noyalib::to_string(&marker)?)?;
+    Ok(())
+}
+
+/// Return whether `.envrc` is owned by CIM and can be regenerated.
+pub fn workspace_marker_manages_direnv(
+    workspace_path: &Path,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    Ok(workspace_marker_direnv_ownership(workspace_path)? == Some(true))
+}
+
+/// Return the explicit `.envrc` ownership state from the workspace marker.
+///
+/// `None` distinguishes markers written before CIM tracked file ownership from
+/// an explicit user-managed state.
+pub fn workspace_marker_direnv_ownership(
+    workspace_path: &Path,
+) -> Result<Option<bool>, Box<dyn std::error::Error>> {
+    let content = fs::read_to_string(workspace_path.join(WORKSPACE_MARKER_FILE))?;
+    let marker: WorkspaceMarker = noyalib::from_str(&content)?;
+    Ok(marker.direnv_file_managed)
+}
+
 /// Recursively copy all files and directories from src to dst
 pub fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // Create destination directory if it doesn't exist
@@ -359,8 +412,10 @@ fn clone_target_repo(
     let clone_result = if version.is_some() {
         // For version checkout, we need full history to access branches/tags
         git_operations::clone_repo(git_source, dest, None)?
-    } else if is_url(git_source) {
-        // For main branch, use shallow clone
+    } else if is_git_url(git_source) {
+        // For main branch of a git URL (including file:// and ssh://), use
+        // a shallow clone. git ignores --depth for plain local paths (e.g.
+        // a bare repo given by path), so those take the full-clone branch.
         git_operations::clone_repo_shallow(git_source, dest, 1)?
     } else {
         // For local repos without version, still do full clone since shallow clone of local repos is not very useful
@@ -391,30 +446,6 @@ fn checkout_version_if_requested(
         ));
     }
     Ok(())
-}
-
-/// Locate `targets/<target>/` inside the cloned repo, erroring with a
-/// version-aware message if it doesn't have an `sdk.yml`.
-fn locate_target_dir(
-    repo_path: &Path,
-    target: &str,
-    version: Option<&str>,
-) -> Result<PathBuf, anyhow::Error> {
-    let target_dir = repo_path.join("targets").join(target);
-    let config_path = target_dir.join(SDK_CONFIG_FILE);
-
-    if !config_path.exists() {
-        return Err(anyhow::anyhow!(
-            "Target '{}' not found or missing sdk.yml in repository{}",
-            target,
-            if let Some(v) = version {
-                format!(" at version '{}'", v)
-            } else {
-                String::new()
-            }
-        ));
-    }
-    Ok(target_dir)
 }
 
 /// Prepare the directory the target's files will be extracted into: either a
@@ -462,6 +493,7 @@ fn prepare_extraction_dir(
 /// * `git_source` - Git repository URL or local path
 /// * `target` - Target name to extract
 /// * `version` - Optional version (branch/tag) to checkout
+/// * `selection` - How to locate the sdk.yml inside the repository
 /// * `persistent_dir` - Optional directory to extract files to. If None, uses tempfile with mem::forget
 ///
 /// When `persistent_dir` is Some, files are extracted there and caller is responsible for cleanup.
@@ -470,8 +502,9 @@ pub fn resolve_target_config_from_git(
     git_source: &str,
     target: &str,
     version: Option<&str>,
+    selection: ManifestSelection<'_>,
     persistent_dir: Option<&Path>,
-) -> Result<PathBuf, anyhow::Error> {
+) -> Result<ResolvedManifest, anyhow::Error> {
     // Create a temporary directory for clone
     let temp_dir = tempfile::tempdir()
         .map_err(|e| anyhow::anyhow!("Failed to create temp directory: {}", e))?;
@@ -480,8 +513,24 @@ pub fn resolve_target_config_from_git(
     clone_target_repo(git_source, version, temp_path)?;
     checkout_version_if_requested(temp_path, version)?;
 
-    // Check if target exists and has sdk.yml
-    let target_dir = locate_target_dir(temp_path, target, version)?;
+    let manifest_path =
+        resolve_manifest_path(temp_path, target, selection).map_err(|e| match version {
+            Some(v) => anyhow::anyhow!("{} (at version '{}')", e, v),
+            None => e,
+        })?;
+    let manifest_dir = temp_path.join(&manifest_path);
+    let manifest_dir = manifest_dir.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Manifest path has no parent directory: {}",
+            manifest_path.display()
+        )
+    })?;
+    // A manifest at the repository root makes the whole clone the source of
+    // the copy below; its git metadata is not part of the target.
+    if manifest_dir == temp_path {
+        fs::remove_dir_all(temp_path.join(".git"))
+            .map_err(|e| anyhow::anyhow!("Failed to remove clone metadata: {}", e))?;
+    }
 
     // Extract to persistent directory or create a temporary one
     let (extraction_path, temp_dir_keeper) = prepare_extraction_dir(persistent_dir, target)?;
@@ -489,7 +538,7 @@ pub fn resolve_target_config_from_git(
     // Recursively copy all files and directories from target directory to extraction path
     // This ensures that any files referenced in copy_files are available, including
     // files in subdirectories like patches/qemu/*.patch
-    copy_dir_recursive(&target_dir, &extraction_path)
+    copy_dir_recursive(manifest_dir, &extraction_path)
         .map_err(|e| anyhow::anyhow!("Failed to copy target directory contents: {}", e))?;
 
     let persistent_config = extraction_path.join(SDK_CONFIG_FILE);
@@ -499,12 +548,24 @@ pub fn resolve_target_config_from_git(
         std::mem::forget(temp_keeper);
     }
 
-    Ok(persistent_config)
+    Ok(ResolvedManifest {
+        config_path: persistent_config,
+        manifest_path,
+    })
+}
+
+/// A manifest copied out of a source repository for workspace initialization.
+#[derive(Debug)]
+pub struct ResolvedManifest {
+    pub config_path: PathBuf,
+    pub manifest_path: PathBuf,
 }
 
 /// Resolve the config_source_dir from the workspace marker
 ///
-/// If the config_source_dir is a URL, re-clones the repo into a fresh TempDir
+/// If the config_source_dir is a git source (URL, `file://`, bare repo, or a
+/// local checkout recorded together with a version), re-clones the repo at the
+/// recorded version into a fresh TempDir and returns that target directory.
 /// Returns the directory path and the TempDir (if created) to keep it alive
 pub fn resolve_config_source_dir_from_marker(
     workspace_path: &Path,
@@ -526,25 +587,39 @@ pub fn resolve_config_source_dir_from_marker(
     };
 
     if let Some(ref source_dir_str) = marker.config_source_dir {
-        if is_url(source_dir_str) {
-            // Remote git source: re-clone to a fresh temp dir
+        let version = if marker.target_version == "latest" {
+            None
+        } else {
+            Some(marker.target_version.as_str())
+        };
+        // A local non-bare checkout used with `cim init -v` is recorded as
+        // its repository root; the target was read from the committed tree
+        // at that version, not from the live working tree, so it has to be
+        // fetched through git again like any other git source.
+        let local_checkout_at_version =
+            version.is_some() && Path::new(source_dir_str).join(".git").exists();
+        if is_git_source(source_dir_str) || local_checkout_at_version {
+            // Git source (remote URL, file://, bare repo, or a local
+            // checkout at a version): re-clone to a fresh temp dir
             let temp_dir = match tempfile::tempdir() {
                 Ok(d) => d,
                 Err(_) => return (workspace_path.to_path_buf(), None),
-            };
-            let version = if marker.target_version == "latest" {
-                None
-            } else {
-                Some(marker.target_version.as_str())
             };
             match resolve_target_config_from_git(
                 source_dir_str,
                 &marker.target,
                 version,
+                marker
+                    .manifest_path
+                    .as_deref()
+                    .map_or(ManifestSelection::TargetsLayout, |path| {
+                        ManifestSelection::Explicit(Path::new(path))
+                    }),
                 Some(temp_dir.path()),
             ) {
-                Ok(config_file_path) => {
-                    let dir = config_file_path
+                Ok(manifest) => {
+                    let dir = manifest
+                        .config_path
                         .parent()
                         .unwrap_or(temp_dir.path())
                         .to_path_buf();
@@ -559,6 +634,19 @@ pub fn resolve_config_source_dir_from_marker(
             // Local path: use if it exists
             let p = PathBuf::from(source_dir_str);
             if p.exists() {
+                if let Some(manifest_path) = &marker.manifest_path {
+                    let manifest = p.join(manifest_path);
+                    if manifest.is_file() {
+                        let dir = manifest.parent().unwrap_or(&p).to_path_buf();
+                        return (dir, None);
+                    }
+                    messages::error(&format!(
+                        "Manifest {} recorded in {} no longer exists",
+                        manifest_path,
+                        p.display()
+                    ));
+                    return (workspace_path.to_path_buf(), None);
+                }
                 return (p, None);
             }
         }
@@ -603,11 +691,72 @@ pub fn is_url(input: &str) -> bool {
     input.starts_with("http://") || input.starts_with("https://") || input.starts_with("git@")
 }
 
+/// Check if a manifest source string must be accessed through git (cloned or
+/// queried with `git ls-remote`) rather than read as a local directory.
+///
+/// This is a superset of [`is_url`] meant only for classifying *manifest
+/// sources* (`--source`, `default_source`, `extends.source`, the
+/// `.workspace` marker's `config_source_dir`). It additionally accepts:
+///
+/// - `file://` and `ssh://` git URLs, and
+/// - a local path to a bare git repository (a directory with a `HEAD` file
+///   and an `objects/` directory but no `targets/` working tree).
+///
+/// [`is_url`] deliberately stays narrower, because it also decides whether a
+/// `copy_files` source is downloaded over HTTP, where `file://` must not be
+/// handed to the HTTP client.
+pub fn is_git_source(input: &str) -> bool {
+    is_git_url(input) || is_bare_git_repo(Path::new(input))
+}
+
+/// True for strings git understands as a repository URL: everything
+/// [`is_url`] accepts plus the `file://` and `ssh://` schemes and any
+/// scp-like `[user@]host:path` address (see [`is_scp_like`]).
+fn is_git_url(input: &str) -> bool {
+    is_url(input)
+        || input.starts_with("file://")
+        || input.starts_with("ssh://")
+        || is_scp_like(input)
+}
+
+/// True for an scp-like SSH address such as `user@host:path`,
+/// `host:org/repo.git` or an ssh-config alias `alias:org/repo`.
+///
+/// Follows git's own rule (`url_is_local_not_ssh()` in git's `connect.c`):
+/// the string is scp-like when it contains a `:` and no `/` comes before the
+/// first `:`. In addition:
+///
+/// - a single-letter host is a Windows drive (`C:\x`, `C:/x`), not a host,
+/// - an empty host or empty path (`:foo`, `host:`) is not an address, and
+/// - a string naming an existing local path stays local, so a directory
+///   literally called `host:dir` is still read in place.
+fn is_scp_like(input: &str) -> bool {
+    let Some((host, path)) = input.split_once(':') else {
+        return false;
+    };
+    if host.is_empty() || path.is_empty() || host.contains('/') || host.contains('\\') {
+        return false;
+    }
+    if host.len() == 1 && host.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    !Path::new(input).exists()
+}
+
+/// True when `path` looks like a bare git repository: it has a `HEAD` file
+/// and an `objects/` directory, and no `targets/` directory (which would make
+/// it a usable manifest working tree instead).
+fn is_bare_git_repo(path: &Path) -> bool {
+    path.join("HEAD").is_file() && path.join("objects").is_dir() && !path.join("targets").exists()
+}
+
 /// Expand environment variables in a path string
 ///
 /// This function expands environment variables in path strings.
 /// It supports Unix-style $VAR and ${VAR}, Windows-style %VAR%, and tilde (~) expansion.
 /// If an environment variable is not found, it leaves the variable reference unchanged.
+/// `$$` is Make's escape for a literal `$`, so `$$VAR` and `$${VAR}` are left
+/// unchanged too.
 ///
 /// # Examples
 ///
@@ -616,6 +765,7 @@ pub fn is_url(input: &str) -> bool {
 /// expand_env_vars("$HOME/workspace") => "/Users/alice/workspace"
 /// expand_env_vars("${HOME}/tmp/mirror") => "/Users/alice/tmp/mirror"
 /// expand_env_vars("~/workspace") => "/Users/alice/workspace"
+/// expand_env_vars("$$HOME/bin") => "$$HOME/bin"
 ///
 /// // Windows style (USERPROFILE=C:\Users\alice):
 /// expand_env_vars("%USERPROFILE%\\workspace") => "C:\\Users\\alice\\workspace"
@@ -632,7 +782,8 @@ pub fn expand_env_vars(path: &str) -> String {
 /// real environment variable with the same name.
 ///
 /// Supports Unix-style `$VAR` and `${VAR}`, Windows-style `%VAR%`, and tilde
-/// (`~`) expansion.  Unknown variables are left unchanged.
+/// (`~`) expansion.  Unknown variables are left unchanged, and so are `$$VAR`
+/// and `$${VAR}`, since `$$` is Make's escape for a literal `$`.
 pub fn expand_env_vars_with_overrides(
     path: &str,
     overrides: &std::collections::HashMap<&str, &str>,
@@ -686,7 +837,21 @@ pub fn expand_env_vars_with_overrides(
     }
 
     // Handle ${VAR} syntax
-    while let Some(start) = result.find("${") {
+    let mut search_from = 0;
+    while let Some(rel) = result[search_from..].find("${") {
+        let start = search_from + rel;
+        // An even run of `$` ending here means this `$` is the second half
+        // of a `$$` escape, so `$${VAR}` stays as is.
+        let dollars = result[..=start]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'$')
+            .count();
+        if dollars % 2 == 0 {
+            search_from = start + 1;
+            continue;
+        }
+        search_from = start;
         if let Some(end) = result[start..].find('}') {
             let var_name = &result[start + 2..start + end].to_string();
             if let Some(value) = resolve_var(var_name, overrides) {
@@ -705,7 +870,10 @@ pub fn expand_env_vars_with_overrides(
     let mut i = 0;
 
     while i < chars.len() {
-        if chars[i] == '$' && i + 1 < chars.len() {
+        if chars[i] == '$' && chars.get(i + 1) == Some(&'$') {
+            // `$$` escape: keep both, so `$$VAR` is not expanded.
+            i += 2;
+        } else if chars[i] == '$' && i + 1 < chars.len() {
             // Find the end of the variable name
             let var_start = i + 1;
             let mut var_end = var_start;
@@ -737,12 +905,28 @@ pub fn expand_env_vars_with_overrides(
     chars.into_iter().collect()
 }
 
-/// Return `true` if `s` contains a `$` that is **not** part of a `${{ … }}`
-/// manifest-variable reference.
+/// Return `true` if `s` contains a `$` reference that neither cim nor Make
+/// can make sense of.
 ///
-/// `${{ VAR }}` patterns are intentionally kept as-is so that Makefile
-/// generation can later convert them to `$(VAR)` Make references.  They must
-/// not trigger the "unresolved host env var" warning.
+/// This runs on manifest `variables:` values *after* host env expansion,
+/// and those values end up verbatim (modulo `${{ VAR }}` → `$(VAR)`) on the
+/// right-hand side of a `VAR ?= value` line in the generated Makefile. The
+/// following are therefore **not** unresolved:
+///
+/// - `${{ VAR }}` manifest-variable references, which Makefile generation
+///   converts to `$(VAR)` Make references.
+/// - `$(NAME)` / `$(func args)` Make references and function calls (with
+///   balanced parentheses). cim never expands these; Make does at build
+///   time. Their contents are still checked, so `$(dir $UNSET)` is flagged.
+/// - `$$`, Make's escape for a literal `$`.
+///
+/// Everything else is flagged:
+///
+/// - `$VAR` / `${VAR}` host env var references that [`expand_env_vars`]
+///   could not resolve because the variable is unset (the user meant a
+///   host variable that is missing).
+/// - A `${{` with no closing `}}`, or an empty `${{ }}`.
+/// - A `$(` with no matching `)`, or a trailing / otherwise stray `$`.
 ///
 /// # Examples
 ///
@@ -752,25 +936,60 @@ pub fn expand_env_vars_with_overrides(
 /// assert!(!has_unresolved_env_var_refs("https://example.com"));
 /// assert!(!has_unresolved_env_var_refs("${{ WORKSPACE }}/bin"));
 /// assert!(!has_unresolved_env_var_refs("${{ A }}/${{ B }}"));
+/// assert!(!has_unresolved_env_var_refs("-j$$(nproc)"));
+/// assert!(!has_unresolved_env_var_refs("${{ WORKSPACE }}/release/$(CUSTOMER)"));
 /// assert!(has_unresolved_env_var_refs("$UNSET_HOST_VAR/path"));
 /// assert!(has_unresolved_env_var_refs("${{ WORKSPACE }}/$UNSET"));
+/// assert!(has_unresolved_env_var_refs("${{ WORKSPACE"));
 /// ```
 pub fn has_unresolved_env_var_refs(s: &str) -> bool {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'$' {
-            // Check for ${{ … }} pattern — skip it entirely.
-            if bytes.get(i + 1) == Some(&b'{') && bytes.get(i + 2) == Some(&b'{') {
-                if let Some(rel) = s[i + 3..].find("}}") {
-                    i = i + 3 + rel + 2;
-                    continue;
-                }
-            }
-            // A bare `$` that is not part of a manifest-variable reference.
-            return true;
+        if bytes[i] != b'$' {
+            i += 1;
+            continue;
         }
-        i += 1;
+        match bytes.get(i + 1) {
+            // `$$` is Make's escape for a literal `$`.
+            Some(b'$') => {
+                i += 2;
+            }
+            // `${{ VAR }}` manifest-variable reference.
+            Some(b'{') if bytes.get(i + 2) == Some(&b'{') => match s[i + 3..].find("}}") {
+                Some(rel) if !s[i + 3..i + 3 + rel].trim().is_empty() => {
+                    i = i + 3 + rel + 2;
+                }
+                // Unterminated or empty: cim cannot turn it into `$(VAR)`.
+                _ => return true,
+            },
+            // `$(...)` Make variable reference or function call.
+            Some(b'(') => {
+                let open = i + 2;
+                let mut depth = 1usize;
+                let mut j = open;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth > 0 {
+                    // No matching `)`.
+                    return true;
+                }
+                // `j` is one past the matching `)`.
+                if has_unresolved_env_var_refs(&s[open..j - 1]) {
+                    return true;
+                }
+                i = j;
+            }
+            // `$VAR`, `${VAR}` left unexpanded by `expand_env_vars`, or a
+            // stray `$`.
+            _ => return true,
+        }
     }
     false
 }
@@ -793,6 +1012,7 @@ pub fn has_unresolved_env_var_refs(s: &str) -> bool {
 ///
 /// assert_eq!(find_unresolved_env_var_name("https://example.com"), None);
 /// assert_eq!(find_unresolved_env_var_name("${{ WORKSPACE }}/bin"), None);
+/// assert_eq!(find_unresolved_env_var_name("$$UNSET_VAR/path"), None);
 /// assert_eq!(
 ///     find_unresolved_env_var_name("$UNSET_HOST_VAR/path"),
 ///     Some("UNSET_HOST_VAR".to_string())
@@ -807,6 +1027,11 @@ pub fn find_unresolved_env_var_name(s: &str) -> Option<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'$' {
+            // Skip a `$$` escape, so `$$VAR` is not reported.
+            if bytes.get(i + 1) == Some(&b'$') {
+                i += 2;
+                continue;
+            }
             // Skip a `${{ … }}` manifest-variable reference entirely.
             if bytes.get(i + 1) == Some(&b'{') && bytes.get(i + 2) == Some(&b'{') {
                 if let Some(rel) = s[i + 3..].find("}}") {
@@ -838,12 +1063,14 @@ pub fn find_unresolved_env_var_name(s: &str) -> Option<String> {
 /// Resolve manifest variable values by expanding host env vars within them.
 ///
 /// Each value in the raw map is passed through [`expand_env_vars`]. If a value
-/// still contains a `$` character after expansion — and that `$` is **not**
-/// part of a `${{ VAR }}` manifest-variable reference — a warning is logged so
-/// the user knows the variable is unresolved.
+/// still contains a reference that [`has_unresolved_env_var_refs`] considers
+/// unresolved (typically an unset host env var such as `$FOO` / `${FOO}`), a
+/// warning is logged so the user knows the variable is unresolved.
 ///
 /// `${{ VAR }}` patterns are left in place intentionally: Makefile generation
-/// will convert them to `$(VAR)` Make references at a later stage.
+/// will convert them to `$(VAR)` Make references at a later stage. Make
+/// references such as `$(CUSTOMER)` are likewise passed through untouched
+/// and do not warn, since Make resolves them at build time.
 ///
 /// # Example
 ///
@@ -852,6 +1079,7 @@ pub fn find_unresolved_env_var_name(s: &str) -> Option<String> {
 ///   DOCKER_DEFAULT_PLATFORM: $HOST_DEFAULT_PLATFORM    # resolved from env
 ///   SDK_BASE_URL: https://example.com/sdk               # literal
 ///   TOOLCHAIN_PATH: ${{ WORKSPACE }}/toolchains/bin    # passed to Make
+///   RELEASE_DIR: ${{ WORKSPACE }}/release/$(CUSTOMER)  # Make ref, no warning
 /// ```
 pub fn resolve_variables(
     raw: &std::collections::HashMap<String, String>,
@@ -1187,6 +1415,63 @@ pub fn load_config_with_extends(
     Ok(merged)
 }
 
+/// Write the effective Python pin where standard Python version managers can
+/// discover it. CIM records ownership in the workspace marker so removing a
+/// pin deletes only a file that CIM generated and preserves user-managed
+/// `.python-version` files.
+pub fn sync_python_version_file(
+    workspace_path: &Path,
+    python_version: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let marker_path = workspace_path.join(WORKSPACE_MARKER_FILE);
+    let marker_content = fs::read_to_string(&marker_path)?;
+    let mut marker: WorkspaceMarker = noyalib::from_str(&marker_content)?;
+    let version_file = workspace_path.join(".python-version");
+    let managed = marker.python_version_file_managed.unwrap_or(false);
+
+    match python_version {
+        Some(version) => {
+            let normalized = version.trim();
+            if version_file.exists() && !managed {
+                let existing = fs::read_to_string(&version_file)?;
+                if existing.trim() != normalized {
+                    return Err(format!(
+                        "{} already exists with Python '{}', but the manifest requires '{}'. \
+                         Move or remove the user-managed file before running CIM.",
+                        version_file.display(),
+                        existing.trim(),
+                        normalized
+                    )
+                    .into());
+                }
+                return Ok(());
+            }
+
+            let version_file_existed = version_file.exists();
+            fs::write(&version_file, format!("{}\n", normalized))
+                .map_err(|e| format!("Failed to write {}: {}", version_file.display(), e))?;
+            marker.python_version_file_managed = Some(true);
+            if let Err(e) = fs::write(&marker_path, noyalib::to_string(&marker)?) {
+                if !version_file_existed {
+                    let _ = fs::remove_file(&version_file);
+                }
+                return Err(e.into());
+            }
+        }
+        None if managed => {
+            if version_file.exists() {
+                fs::remove_file(&version_file)
+                    .map_err(|e| format!("Failed to remove {}: {}", version_file.display(), e))?;
+            }
+            marker.python_version_file_managed = None;
+            fs::write(&marker_path, noyalib::to_string(&marker)?)?;
+        }
+        None => {}
+    }
+
+    Ok(())
+}
+
 /// Recursively resolve `extends:` for a single already-loaded config,
 /// looking up ancestor files by naming convention under `dir`'s
 /// `.cim/target-overlays/` subfolder.
@@ -1486,6 +1771,26 @@ mod tests {
         (temp_dir, workspace_path)
     }
 
+    fn create_test_workspace_marker(workspace_path: &Path) {
+        let config_path = workspace_path.join(SDK_CONFIG_FILE);
+        fs::write(&config_path, "gits: []\n").unwrap();
+        create_workspace_marker(CreateWorkspaceMarkerParams {
+            workspace_path,
+            config_name: SDK_CONFIG_FILE,
+            original_config_path: &config_path,
+            mirror_path: Path::new("/tmp/test-mirror"),
+            original_identifier: Some("test"),
+            target_version: None,
+            skip_mirror: false,
+            source_path: None,
+            manifest_path: None,
+            match_pattern: None,
+            include_group: None,
+            exclude_group: None,
+        })
+        .unwrap();
+    }
+
     #[test]
     fn test_discover_dependency_files_none_present() {
         let (_temp_dir, workspace_path) = create_test_workspace();
@@ -1596,9 +1901,12 @@ mod tests {
             cim_commit: "6b4768b7".to_string(),
             no_mirror: Some(true),
             config_source_dir: Some("/path/to/source".to_string()),
+            manifest_path: Some("cim/sdk.yml".to_string()),
             match_pattern: None,
             include_groups: None,
             exclude_groups: None,
+            python_version_file_managed: Some(true),
+            direnv_file_managed: Some(true),
         };
 
         let serialized = noyalib::to_string(&marker).expect("Failed to serialize marker");
@@ -1617,6 +1925,74 @@ mod tests {
         assert_eq!(marker.cim_commit, deserialized.cim_commit);
         assert_eq!(marker.no_mirror, deserialized.no_mirror);
         assert_eq!(marker.config_source_dir, deserialized.config_source_dir);
+        assert_eq!(marker.manifest_path, deserialized.manifest_path);
+        assert_eq!(
+            marker.python_version_file_managed,
+            deserialized.python_version_file_managed
+        );
+        assert_eq!(marker.direnv_file_managed, deserialized.direnv_file_managed);
+    }
+
+    #[test]
+    fn test_sync_python_version_file_removes_only_managed_file() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        create_test_workspace_marker(&workspace_path);
+
+        sync_python_version_file(&workspace_path, Some("3.13")).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace_path.join(".python-version")).unwrap(),
+            "3.13\n"
+        );
+
+        sync_python_version_file(&workspace_path, None).unwrap();
+        assert!(!workspace_path.join(".python-version").exists());
+    }
+
+    #[test]
+    fn test_sync_python_version_file_preserves_user_managed_file() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        create_test_workspace_marker(&workspace_path);
+        let version_file = workspace_path.join(".python-version");
+        fs::write(&version_file, "3.12\n").unwrap();
+
+        sync_python_version_file(&workspace_path, None).unwrap();
+        assert_eq!(fs::read_to_string(&version_file).unwrap(), "3.12\n");
+
+        let err = sync_python_version_file(&workspace_path, Some("3.13")).unwrap_err();
+        assert!(err.to_string().contains("user-managed"));
+    }
+
+    #[test]
+    fn test_sync_python_version_file_does_not_claim_matching_user_file() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        create_test_workspace_marker(&workspace_path);
+        let version_file = workspace_path.join(".python-version");
+        fs::write(&version_file, "3.13\n").unwrap();
+
+        sync_python_version_file(&workspace_path, Some("3.13")).unwrap();
+        sync_python_version_file(&workspace_path, None).unwrap();
+
+        assert_eq!(fs::read_to_string(version_file).unwrap(), "3.13\n");
+        assert_eq!(
+            noyalib::from_str::<WorkspaceMarker>(
+                &fs::read_to_string(workspace_path.join(WORKSPACE_MARKER_FILE)).unwrap()
+            )
+            .unwrap()
+            .python_version_file_managed,
+            None
+        );
+    }
+
+    #[test]
+    fn test_sync_python_version_file_updates_managed_pin() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        create_test_workspace_marker(&workspace_path);
+        let version_file = workspace_path.join(".python-version");
+
+        sync_python_version_file(&workspace_path, Some("3.13")).unwrap();
+        sync_python_version_file(&workspace_path, Some("3.14.2")).unwrap();
+
+        assert_eq!(fs::read_to_string(version_file).unwrap(), "3.14.2\n");
     }
 
     #[test]
@@ -1640,7 +2016,8 @@ mod tests {
             original_identifier: None,
             target_version: None,
             skip_mirror: false,
-            source_url: None,
+            source_path: Some("https://example.com/project.git"),
+            manifest_path: Some(Path::new("cim/sdk.yml")),
             match_pattern: None,
             include_group: None,
             exclude_group: None,
@@ -1659,6 +2036,38 @@ mod tests {
         assert_eq!(marker.target, "test-config.yml");
         assert!(!marker.config_sha256.is_empty());
         assert_eq!(marker.mirror_path, "/tmp/test-mirror");
+        assert_eq!(marker.manifest_path.as_deref(), Some("cim/sdk.yml"));
+    }
+
+    #[test]
+    fn test_resolve_local_manifest_source_from_marker() {
+        let (_workspace_temp, workspace_path) = create_test_workspace();
+        let (_source_temp, source_path) = create_test_workspace();
+        fs::create_dir_all(source_path.join("cim")).unwrap();
+        fs::write(source_path.join("cim/sdk.yml"), "gits: []\n").unwrap();
+        let workspace_config = workspace_path.join(SDK_CONFIG_FILE);
+        fs::write(&workspace_config, "gits: []\n").unwrap();
+        let source = source_path.to_string_lossy().to_string();
+
+        create_workspace_marker(CreateWorkspaceMarkerParams {
+            workspace_path: &workspace_path,
+            config_name: SDK_CONFIG_FILE,
+            original_config_path: &workspace_config,
+            mirror_path: Path::new("/tmp/test-mirror"),
+            original_identifier: Some("project"),
+            target_version: None,
+            skip_mirror: false,
+            source_path: Some(&source),
+            manifest_path: Some(Path::new("cim/sdk.yml")),
+            match_pattern: None,
+            include_group: None,
+            exclude_group: None,
+        })
+        .unwrap();
+
+        let (config_source_dir, _temp_dir) =
+            resolve_config_source_dir_from_marker(&workspace_path, &workspace_config);
+        assert_eq!(config_source_dir, source_path.join("cim"));
     }
 
     #[test]
@@ -1825,6 +2234,64 @@ mod tests {
     }
 
     #[test]
+    fn test_expand_env_vars_dollar_escape() {
+        // `$$` is Make's escape for a literal `$`: `$$VAR` and `$${VAR}`
+        // must reach the Makefile untouched, not as `$<value>`.
+        let mut overrides = std::collections::HashMap::new();
+        overrides.insert("HOME", "/home/alice");
+        let expand = |s: &str| expand_env_vars_with_overrides(s, &overrides);
+
+        assert_eq!(expand("$$HOME/bin"), "$$HOME/bin");
+        assert_eq!(expand("$${HOME}/bin"), "$${HOME}/bin");
+        assert_eq!(expand("-j$$(nproc)"), "-j$$(nproc)");
+        assert_eq!(expand("$(shell echo $$HOME)"), "$(shell echo $$HOME)");
+        // An odd run: `$$` escape followed by a live `$HOME`.
+        assert_eq!(expand("$$$HOME/bin"), "$$/home/alice/bin");
+        assert_eq!(expand("$$${HOME}/bin"), "$$/home/alice/bin");
+        // An escaped reference does not stop later ones from expanding.
+        assert_eq!(expand("$${HOME}:${HOME}"), "$${HOME}:/home/alice");
+        assert_eq!(expand("$$HOME:$HOME"), "$$HOME:/home/alice");
+    }
+
+    #[test]
+    fn test_resolve_variables_dollar_escape() {
+        std::env::set_var("CIM_TEST_DOLLAR_ESCAPE", "/expanded");
+        let mut raw = std::collections::HashMap::new();
+        raw.insert("A".to_string(), "$$CIM_TEST_DOLLAR_ESCAPE/bin".to_string());
+        raw.insert(
+            "B".to_string(),
+            "$${CIM_TEST_DOLLAR_ESCAPE}/bin".to_string(),
+        );
+        raw.insert("C".to_string(), "$CIM_TEST_DOLLAR_ESCAPE/bin".to_string());
+        let vars = resolve_variables(&raw);
+        assert_eq!(vars["A"], "$$CIM_TEST_DOLLAR_ESCAPE/bin");
+        assert_eq!(vars["B"], "$${CIM_TEST_DOLLAR_ESCAPE}/bin");
+        assert_eq!(vars["C"], "/expanded/bin");
+        for v in vars.values() {
+            assert!(
+                !has_unresolved_env_var_refs(v),
+                "unexpected warning for {}",
+                v
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_unresolved_env_var_name_dollar_escape() {
+        assert_eq!(find_unresolved_env_var_name("$$UNSET_VAR/path"), None);
+        assert_eq!(find_unresolved_env_var_name("$${UNSET_VAR}/path"), None);
+        assert_eq!(
+            find_unresolved_env_var_name("$$$UNSET_VAR/path"),
+            Some("UNSET_VAR".to_string())
+        );
+    }
+
+    #[test]
+    fn test_has_unresolved_env_var_refs_make_escape() {
+        assert!(!has_unresolved_env_var_refs("-j$$(nproc)"));
+    }
+
+    #[test]
     fn test_has_unresolved_env_var_refs_bare_dollar() {
         // A bare $VAR or ${VAR} that was not expanded is a real warning case.
         assert!(has_unresolved_env_var_refs("$UNSET_HOST_VAR/path"));
@@ -1835,6 +2302,52 @@ mod tests {
     fn test_has_unresolved_env_var_refs_mixed() {
         // A mix: the ${{ }} part is fine, but the bare $UNSET is a real warning.
         assert!(has_unresolved_env_var_refs("${{ WORKSPACE }}/$UNSET"));
+    }
+
+    #[test]
+    fn test_has_unresolved_env_var_refs_make_refs_ok() {
+        // $(NAME) and Make function calls are valid Make references that
+        // Make resolves at build time; they must not warn.
+        assert!(!has_unresolved_env_var_refs("$(CUSTOMER)"));
+        assert!(!has_unresolved_env_var_refs(
+            "${{ WORKSPACE }}/release/$(CUSTOMER)"
+        ));
+        assert!(!has_unresolved_env_var_refs("$(WORKSPACE)/a/$(B)/c"));
+        assert!(!has_unresolved_env_var_refs(
+            "$(patsubst %.c,%.o,$(wildcard ${{ WORKSPACE }}/*.c))"
+        ));
+        assert!(!has_unresolved_env_var_refs("$(shell echo $$HOME)"));
+        // `$$` is Make's escape for a literal `$`.
+        assert!(!has_unresolved_env_var_refs("cost-$$5"));
+    }
+
+    #[test]
+    fn test_has_unresolved_env_var_refs_real_problems() {
+        // Unset host env vars inside a Make function are still flagged.
+        assert!(has_unresolved_env_var_refs("$(dir $UNSET)"));
+        // Unbalanced Make reference.
+        assert!(has_unresolved_env_var_refs("$(CUSTOMER"));
+        // Unterminated or empty manifest-variable reference.
+        assert!(has_unresolved_env_var_refs("${{ WORKSPACE /bin"));
+        assert!(has_unresolved_env_var_refs("${{ }}/bin"));
+        // Stray `$`.
+        assert!(has_unresolved_env_var_refs("trailing$"));
+        assert!(has_unresolved_env_var_refs("$(CUSTOMER)/$UNSET"));
+    }
+
+    #[test]
+    fn test_resolve_variables_keeps_make_refs() {
+        let mut raw = std::collections::HashMap::new();
+        raw.insert(
+            "RELEASE_DIR".to_string(),
+            "${{ WORKSPACE }}/release/$(CUSTOMER)".to_string(),
+        );
+
+        let resolved = resolve_variables(&raw);
+        assert_eq!(
+            resolved.get("RELEASE_DIR").map(String::as_str),
+            Some("${{ WORKSPACE }}/release/$(CUSTOMER)")
+        );
     }
 
     #[test]
@@ -2208,6 +2721,85 @@ mod tests {
     #[test]
     fn test_is_url_ssh() {
         assert!(is_url("git@github.com:org/repo.git"));
+    }
+
+    #[test]
+    fn test_is_git_source_urls() {
+        assert!(is_git_source("https://github.com/org/repo.git"));
+        assert!(is_git_source("http://example.com/manifests"));
+        assert!(is_git_source("git@github.com:org/repo.git"));
+        assert!(is_git_source("ssh://git@example.com/org/repo.git"));
+        assert!(is_git_source("file:///srv/git/manifest.git"));
+    }
+
+    #[test]
+    fn test_is_git_source_scp_like_table() {
+        let cases: &[(&str, bool)] = &[
+            // scp-like SSH addresses
+            ("git@github.com:org/repo.git", true),
+            ("joakim@localhost:/tmp/x/bare.git", true),
+            ("user@host:path/repo.git", true),
+            ("host:org/repo", true),
+            ("myalias:org/repo.git", true),
+            ("host:~/repo.git", true),
+            ("[host:22]:repo.git", true),
+            // Local paths, even with a ':' in them
+            ("/tmp/a:b", false),
+            ("./a:b", false),
+            ("../x/y:z", false),
+            ("dir/sub:thing", false),
+            // Windows drive letters are never a host
+            ("C:\\manifests", false),
+            ("C:/manifests", false),
+            ("c:manifests", false),
+            // Degenerate forms
+            (":foo", false),
+            ("host:", false),
+            ("manifests", false),
+            ("a\\b:c", false),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                is_git_source(input),
+                *expected,
+                "is_git_source({:?}) should be {}",
+                input,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_git_source_local_paths() {
+        assert!(!is_git_source("/nonexistent/path/manifest.git"));
+        assert!(!is_git_source("manifests"));
+        assert!(!is_git_source("./relative/path"));
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Plain directory (manifest working tree without git)
+        let plain = tmp.path().join("plain");
+        fs::create_dir_all(plain.join("targets")).unwrap();
+        assert!(!is_git_source(&plain.to_string_lossy()));
+
+        // Bare repository layout
+        let bare = tmp.path().join("bare.git");
+        fs::create_dir_all(bare.join("objects")).unwrap();
+        fs::create_dir_all(bare.join("refs")).unwrap();
+        fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(is_git_source(&bare.to_string_lossy()));
+
+        // Something with HEAD/objects but also a targets/ tree is treated
+        // as a local manifest directory.
+        fs::create_dir_all(bare.join("targets")).unwrap();
+        assert!(!is_git_source(&bare.to_string_lossy()));
+
+        // A non-bare working tree (.git/ subdirectory) is a local directory.
+        let wt = tmp.path().join("wt");
+        fs::create_dir_all(wt.join(".git").join("objects")).unwrap();
+        fs::write(wt.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(wt.join("targets")).unwrap();
+        assert!(!is_git_source(&wt.to_string_lossy()));
     }
 
     #[test]

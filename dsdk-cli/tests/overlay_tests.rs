@@ -23,8 +23,8 @@ mod common;
 
 use common::{create_complex_sdk_config, create_minimal_sdk_config};
 use dsdk_cli::config::{
-    CopyFileConfig, GitConfig, InstallConfig, MakefileInclude, MakefileIncludeConfig,
-    ToolchainConfig,
+    CopyFileConfig, GitConfig, InstallConfig, MakefileInclude, MakefileIncludeConfig, PythonConfig,
+    SdkTarget, ToolchainConfig,
 };
 use dsdk_cli::overlay::{
     apply_overlay, compute_owned_entries, merge_copy_files, merge_gits, merge_install,
@@ -75,6 +75,7 @@ fn new_install_with_gits(
         sentinel: None,
         commands: None,
         depends_on_gits: depends_on_gits.map(|v| v.into_iter().map(String::from).collect()),
+        os: None,
     }
 }
 
@@ -88,6 +89,7 @@ fn new_copy_file(dest: &str) -> CopyFileConfig {
         symlink: None,
         headers: None,
         basic_auth: None,
+        os: None,
     }
 }
 
@@ -324,6 +326,7 @@ fn test_merge_install_own_remove_modify() {
             depends_on: None,
             sentinel: Some(true),
             commands: None,
+            os: None,
         }],
     };
 
@@ -360,6 +363,7 @@ fn test_merge_copy_files_own_remove_modify() {
             symlink: None,
             headers: None,
             basic_auth: None,
+            os: None,
         }],
     };
 
@@ -495,6 +499,36 @@ fn test_apply_overlay_missing_overlay_is_noop_on_lists() {
     assert_eq!(merged.gits.len(), base_len);
 }
 
+#[test]
+fn test_apply_overlay_inherits_base_python_version() {
+    let mut base = create_minimal_sdk_config();
+    base.python = Some(PythonConfig {
+        version: "3.13".to_string(),
+    });
+
+    let merged = apply_overlay(base, create_minimal_sdk_config(), &OverlayConfig::default())
+        .expect("apply_overlay should succeed");
+
+    assert_eq!(merged.python_version(), Some("3.13"));
+}
+
+#[test]
+fn test_apply_overlay_derived_python_version_overrides_base() {
+    let mut base = create_minimal_sdk_config();
+    base.python = Some(PythonConfig {
+        version: "3.13".to_string(),
+    });
+    let mut derived = create_minimal_sdk_config();
+    derived.python = Some(PythonConfig {
+        version: "3.14.2".to_string(),
+    });
+
+    let merged = apply_overlay(base, derived, &OverlayConfig::default())
+        .expect("apply_overlay should succeed");
+
+    assert_eq!(merged.python_version(), Some("3.14.2"));
+}
+
 // ---------------------------------------------------------------------
 // apply_overlay: makefile_include is merged additively, not overridden
 // ---------------------------------------------------------------------
@@ -559,6 +593,173 @@ fn test_apply_overlay_makefile_include_one_sided_is_preserved() {
     let mi = merged.makefile_include.expect("makefile_include missing");
     assert_eq!(mi.files(), &["include base.mk".to_string()]);
     assert!(mi.exclude().is_empty());
+}
+
+// ---------------------------------------------------------------------
+// apply_overlay: envsetup depends_on is merged additively, and inherited
+// references to install steps removed by the overlay are stripped
+// ---------------------------------------------------------------------
+
+fn envsetup(commands: &[&str], depends_on: &[&str]) -> Option<SdkTarget> {
+    Some(SdkTarget::CommandsWithDeps {
+        commands: commands.iter().map(|s| s.to_string()).collect(),
+        depends_on: Some(depends_on.iter().map(|s| s.to_string()).collect()),
+    })
+}
+
+fn remove_install(names: &[&str]) -> OverlayConfig {
+    OverlayConfig {
+        install: Some(InstallOverlay {
+            remove: names.iter().map(|s| s.to_string()).collect(),
+            modify: vec![],
+        }),
+        ..Default::default()
+    }
+}
+
+fn base_with_setup_steps() -> dsdk_cli::config::SdkConfig {
+    let mut base = create_minimal_sdk_config();
+    base.install = Some(vec![
+        new_install("step-a", None),
+        new_install("step-b", None),
+        new_install("step-c", None),
+    ]);
+    base.envsetup = envsetup(&[], &["install-step-a", "install-step-b", "install-step-c"]);
+    base
+}
+
+fn deps(target: &Option<SdkTarget>) -> Vec<String> {
+    target
+        .as_ref()
+        .and_then(|t| t.depends_on())
+        .unwrap_or_default()
+        .to_vec()
+}
+
+#[test]
+fn test_apply_overlay_inherited_envsetup_drops_removed_install_step() {
+    let derived = create_minimal_sdk_config();
+    let merged = apply_overlay(
+        base_with_setup_steps(),
+        derived,
+        &remove_install(&["step-b"]),
+    )
+    .expect("apply_overlay should succeed");
+    assert_eq!(
+        deps(&merged.envsetup),
+        vec!["install-step-a", "install-step-c"]
+    );
+}
+
+#[test]
+fn test_apply_overlay_envsetup_keeps_ref_to_redefined_install_step() {
+    let mut derived = create_minimal_sdk_config();
+    derived.install = Some(vec![new_install("step-b", None)]);
+    let merged = apply_overlay(
+        base_with_setup_steps(),
+        derived,
+        &remove_install(&["step-b"]),
+    )
+    .expect("apply_overlay should succeed");
+    assert_eq!(
+        deps(&merged.envsetup),
+        vec!["install-step-a", "install-step-b", "install-step-c"]
+    );
+}
+
+#[test]
+fn test_apply_overlay_envsetup_depends_on_is_joined_and_deduped() {
+    // A derived target that still repeats the base's list (the old way)
+    // gets the same result as one that only lists its own steps.
+    let mut derived = create_minimal_sdk_config();
+    derived.install = Some(vec![new_install("step-own", None)]);
+    derived.envsetup = envsetup(
+        &[],
+        &["install-step-a", "install-step-c", "install-step-own"],
+    );
+    let merged = apply_overlay(
+        base_with_setup_steps(),
+        derived,
+        &remove_install(&["step-b"]),
+    )
+    .expect("apply_overlay should succeed");
+    assert_eq!(
+        deps(&merged.envsetup),
+        vec!["install-step-a", "install-step-c", "install-step-own"]
+    );
+}
+
+#[test]
+fn test_apply_overlay_envsetup_own_commands_replace_base_commands_only() {
+    let mut base = base_with_setup_steps();
+    base.envsetup = envsetup(&["@echo base"], &["install-step-a"]);
+    let mut derived = create_minimal_sdk_config();
+    derived.envsetup = Some(SdkTarget::Commands(vec!["@echo derived".to_string()]));
+    let merged = apply_overlay(base, derived, &OverlayConfig::default())
+        .expect("apply_overlay should succeed");
+    let setup = merged.envsetup.expect("envsetup missing");
+    assert_eq!(setup.commands(), &["@echo derived".to_string()]);
+    assert_eq!(
+        setup.depends_on(),
+        Some(&["install-step-a".to_string()][..])
+    );
+}
+
+#[test]
+fn test_apply_overlay_depends_only_envsetup_keeps_base_commands() {
+    let mut base = base_with_setup_steps();
+    base.envsetup = envsetup(&["@echo base"], &["install-step-a"]);
+    let mut derived = create_minimal_sdk_config();
+    derived.install = Some(vec![new_install("step-own", None)]);
+    derived.envsetup = envsetup(&[], &["install-step-own"]);
+    let merged = apply_overlay(base, derived, &OverlayConfig::default())
+        .expect("apply_overlay should succeed");
+    let setup = merged.envsetup.expect("envsetup missing");
+    assert_eq!(setup.commands(), &["@echo base".to_string()]);
+    assert_eq!(
+        deps(&Some(setup)),
+        vec!["install-step-a", "install-step-own"]
+    );
+}
+
+#[test]
+fn test_apply_overlay_strips_removed_install_ref_from_base_git_build_depends_on() {
+    let mut base = base_with_setup_steps();
+    base.gits = vec![GitConfig {
+        build_depends_on: Some(vec![
+            "install-step-b".to_string(),
+            "sdk-envsetup".to_string(),
+        ]),
+        ..new_git("app", "https://example.com/app.git", "main")
+    }];
+    let merged = apply_overlay(
+        base,
+        create_minimal_sdk_config(),
+        &remove_install(&["step-b"]),
+    )
+    .expect("apply_overlay should succeed");
+    assert_eq!(
+        merged.gits[0].build_depends_on.as_deref(),
+        Some(&["sdk-envsetup".to_string()][..])
+    );
+}
+
+#[test]
+fn test_apply_overlay_keeps_dangling_ref_in_derived_own_envsetup() {
+    // Only inherited references are stripped; the derived target's own
+    // reference to a step it removed is left for the author to fix.
+    let mut derived = create_minimal_sdk_config();
+    derived.envsetup = envsetup(&[], &["install-step-b"]);
+    let merged = apply_overlay(
+        base_with_setup_steps(),
+        derived,
+        &remove_install(&["step-b"]),
+    )
+    .expect("apply_overlay should succeed");
+    assert_eq!(
+        deps(&merged.envsetup),
+        vec!["install-step-a", "install-step-c", "install-step-b"]
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -710,6 +911,7 @@ fn test_compute_owned_entries_across_all_sections() {
                 depends_on: None,
                 sentinel: None,
                 commands: None,
+                os: None,
             }],
         }),
         copy_files: None,
@@ -744,4 +946,49 @@ fn test_compute_owned_entries_default_overlay_and_minimal_derived_is_empty() {
     assert!(owned.toolchains.is_empty());
     assert!(owned.install.is_empty());
     assert!(owned.copy_files.is_empty());
+}
+
+// ---------------------------------------------------------------------
+// apply_overlay: top-level custom phase targets
+// ---------------------------------------------------------------------
+
+fn custom(name: &str, cmd: &str, deps: &[&str]) -> (String, SdkTarget) {
+    (
+        name.to_string(),
+        SdkTarget::CommandsWithDeps {
+            commands: vec![cmd.to_string()],
+            depends_on: Some(deps.iter().map(|s| s.to_string()).collect()),
+        },
+    )
+}
+
+#[test]
+fn test_apply_overlay_custom_phases_inherited_and_overridden() {
+    let mut base = base_with_setup_steps();
+    base.custom_phases.extend([
+        custom(
+            "prune",
+            "echo base prune",
+            &["install-step-a", "install-step-b"],
+        ),
+        custom("lint", "echo base lint", &[]),
+    ]);
+    let mut derived = create_minimal_sdk_config();
+    derived
+        .custom_phases
+        .extend([custom("lint", "echo derived lint", &[])]);
+    derived
+        .custom_phases
+        .extend([custom("deploy", "echo deploy", &[])]);
+
+    let merged = apply_overlay(base, derived, &remove_install(&["step-b"]))
+        .expect("apply_overlay should succeed");
+
+    let prune = merged.custom_phases.get("prune").expect("prune inherited");
+    assert_eq!(prune.depends_on().unwrap(), ["install-step-a"]);
+    assert_eq!(
+        merged.custom_phases["lint"].commands(),
+        vec!["echo derived lint".to_string()]
+    );
+    assert!(merged.custom_phases.contains_key("deploy"));
 }

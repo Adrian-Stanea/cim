@@ -18,10 +18,13 @@ use crate::update_cmd::{update_mirror_repos, update_workspace_repos_with_result}
 use crate::version::spawn_version_check;
 use dsdk_cli::config::SdkConfigCore;
 use dsdk_cli::download::{copy_yaml_files_to_workspace, process_copy_files};
+use dsdk_cli::manifest_index::{
+    discover_targets, resolve_manifest_path, ManifestSelection, PROJECT_CONFIG_FILE,
+};
 use dsdk_cli::workspace::{
     create_workspace_marker, download_config_from_url, expand_env_vars,
-    expand_manifest_vars_in_config, get_all_sources_from_config, get_home_dir, is_url,
-    load_config_with_extends, load_config_with_user_overrides, require_workspace_config,
+    expand_manifest_vars_in_config, get_all_sources_from_config, get_home_dir, is_git_source,
+    is_url, load_config_with_extends, load_config_with_user_overrides, require_workspace_config,
     resolve_mirror, resolve_target_config_from_git, CreateWorkspaceMarkerParams, OS_DEPS_FILE,
     OVERLAYS_DIR, PYTHON_DEPS_FILE, SDK_CONFIG_FILE, WORKSPACE_MARKER_FILE,
 };
@@ -53,8 +56,19 @@ pub(crate) fn handle_docs_command(docs_command: &DocsCommand) {
         }
     };
 
+    if let Err(e) =
+        dsdk_cli::workspace::sync_python_version_file(&workspace_path, sdk_config.python_version())
+    {
+        messages::error(&e.to_string());
+        return;
+    }
+
     // Ensure documentation dependencies are available before any docs operations
-    if let Err(e) = ensure_docs_dependencies(&workspace_path, sdk_config.direnv()) {
+    if let Err(e) = ensure_docs_dependencies(
+        &workspace_path,
+        sdk_config.direnv(),
+        sdk_config.python_version(),
+    ) {
         messages::error(&format!(
             "Error setting up documentation dependencies: {}",
             e
@@ -357,40 +371,21 @@ pub(crate) fn resolve_target_config(
     }
 }
 
-/// List available targets by scanning directories
+/// List the target names a source repository exposes (see
+/// [`discover_targets`]).
 pub(crate) fn list_available_targets(config_root: &Path) -> Result<Vec<String>, anyhow::Error> {
-    let targets_dir = config_root.join("targets");
-
-    if !targets_dir.exists() {
-        return Err(anyhow::anyhow!(
-            "Targets directory not found: {}",
-            targets_dir.display()
-        ));
-    }
-
-    let mut targets = Vec::new();
-
-    for entry in std::fs::read_dir(&targets_dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            let target_name = entry.file_name().to_string_lossy().to_string();
-            let config_path = entry.path().join(SDK_CONFIG_FILE);
-
-            // Only include directories that have sdk.yml
-            if config_path.exists() {
-                targets.push(target_name);
-            }
-        }
-    }
-
-    targets.sort();
-    Ok(targets)
+    Ok(discover_targets(config_root)?
+        .into_iter()
+        .map(|target| target.name)
+        .collect())
 }
 
 /// Result of resolving a target from one or more manifest sources.
 pub(crate) struct ResolvedTarget {
     /// Path to the resolved sdk.yml
     pub config_path: PathBuf,
+    /// Manifest path relative to the source repository
+    pub manifest_path: PathBuf,
     /// The source URL or path that matched
     pub source_path: String,
     /// Whether the source was a remote git repo (or local with version checkout)
@@ -406,6 +401,22 @@ pub(crate) fn source_label(index: usize) -> &'static str {
     } else {
         "alternate"
     }
+}
+
+/// Return `source` as an absolute path when it names an existing local
+/// directory, otherwise unchanged (URLs, `file://`, ...).
+///
+/// Git sources are recorded in the `.workspace` marker and re-cloned later
+/// (e.g. by `cim release`) from inside the workspace, so a relative path like
+/// `../manifest.git` must not be stored as-is.
+fn absolute_local_source(source: &str) -> String {
+    let p = Path::new(source);
+    if p.is_dir() {
+        if let Ok(abs) = p.canonicalize() {
+            return abs.to_string_lossy().to_string();
+        }
+    }
+    source.to_string()
 }
 
 /// Search multiple manifest sources for a target, returning the first match.
@@ -424,17 +435,25 @@ pub(crate) fn resolve_target_from_sources(
     target: &str,
     version: Option<&str>,
     sources: &[String],
+    selection: ManifestSelection<'_>,
     persistent_dir: Option<&Path>,
 ) -> Result<ResolvedTarget, String> {
     let multi_source = sources.len() > 1;
 
     for (i, source_path) in sources.iter().enumerate() {
-        if is_url(source_path) {
-            match resolve_target_config_from_git(source_path, target, version, persistent_dir) {
-                Ok(path) => {
+        if is_git_source(source_path) {
+            match resolve_target_config_from_git(
+                source_path,
+                target,
+                version,
+                selection,
+                persistent_dir,
+            ) {
+                Ok(manifest) => {
                     return Ok(ResolvedTarget {
-                        config_path: path,
-                        source_path: source_path.clone(),
+                        config_path: manifest.config_path,
+                        manifest_path: manifest.manifest_path,
+                        source_path: absolute_local_source(source_path),
                         is_git_source: true,
                         source_index: i,
                     });
@@ -458,12 +477,14 @@ pub(crate) fn resolve_target_from_sources(
                         source_path,
                         target,
                         Some(v),
+                        selection,
                         persistent_dir,
                     ) {
-                        Ok(path) => {
+                        Ok(manifest) => {
                             return Ok(ResolvedTarget {
-                                config_path: path,
-                                source_path: source_path.clone(),
+                                config_path: manifest.config_path,
+                                manifest_path: manifest.manifest_path,
+                                source_path: absolute_local_source(source_path),
                                 is_git_source: true,
                                 source_index: i,
                             });
@@ -488,17 +509,28 @@ pub(crate) fn resolve_target_from_sources(
                     ));
                 }
             } else {
-                match resolve_target_config(target, &source_root) {
+                match resolve_manifest_path(&source_root, target, selection) {
                     Ok(path) => {
                         return Ok(ResolvedTarget {
-                            config_path: path,
+                            config_path: source_root.join(&path),
+                            manifest_path: path,
                             source_path: source_path.clone(),
                             is_git_source: false,
                             source_index: i,
                         });
                     }
-                    Err(_) => {
+                    Err(e) => {
                         if !multi_source {
+                            let custom_manifest = match selection {
+                                ManifestSelection::Explicit(_) => true,
+                                ManifestSelection::Discover => {
+                                    source_root.join(PROJECT_CONFIG_FILE).exists()
+                                }
+                                ManifestSelection::TargetsLayout => false,
+                            };
+                            if custom_manifest {
+                                return Err(e.to_string());
+                            }
                             let mut msg =
                                 format!("Target '{}' not found in source {}", target, source_path);
                             if let Ok(targets) = list_available_targets(&source_root) {
@@ -714,6 +746,7 @@ fn resolve_extends_chain_from_source_inner(
         &extends.target,
         extends.version.as_deref(),
         &base_sources,
+        ManifestSelection::Discover,
         None,
     )
     .map_err(|e| {
@@ -880,7 +913,14 @@ pub(crate) fn install_pip_packages_if_available(
     for git in &filtered_gits {
         if let Some(reqs) = &git.python_deps {
             messages::status("");
-            install_git_python_deps(workspace_path, &git.name, reqs, false, None)?;
+            install_git_python_deps(
+                workspace_path,
+                &git.name,
+                reqs,
+                false,
+                sdk_config.python_version(),
+                None,
+            )?;
         }
     }
 
@@ -896,6 +936,7 @@ pub(crate) fn install_pip_packages_if_available(
             profile_override: None, // use each file's own default
             mirror_path,
             direnv_cfg: sdk_config.direnv(),
+            python_version: sdk_config.python_version(),
             cert_validation: None, // not exposed via `cim init` yet
         },
     ) {
@@ -917,6 +958,7 @@ pub(crate) fn install_pip_packages_if_available(
 pub(crate) struct InitConfig<'a> {
     pub(crate) target: String,
     pub(crate) source: Option<String>,
+    pub(crate) manifest_path: Option<PathBuf>,
     pub(crate) version: Option<String>,
     pub(crate) workspace: Option<PathBuf>,
     pub(crate) no_mirror: bool,
@@ -936,17 +978,55 @@ pub(crate) struct InitConfig<'a> {
 
 /// Write .envrc and trust the workspace with direnv.
 ///
-/// In symlink mode, .venv points to a shared mirror venv. The generated .envrc resolves the
-/// symlink target and creates the venv at that canonical target path when needed to avoid
-/// workspace-specific shebangs in shared scripts.
-pub(crate) fn setup_direnv(
-    workspace_path: &std::path::Path,
-    direnv_cfg: &dsdk_cli::config::DirenvConfig,
-    symlink: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let venv = direnv_cfg.venv_path_or_default();
+/// In symlink mode, `.venv` points to a shared mirror environment and the
+/// generated file resolves that target. Unpinned work retains the historical
+/// behavior of creating a host-Python venv. A pinned workspace never creates
+/// one implicitly; it directs the user back to CIM's verified backend.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
 
-    let envrc_content = if symlink {
+fn render_direnv_content(
+    venv: &str,
+    symlink: bool,
+    python_version: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let venv_assignment = format!("_cim_venv={}\n", shell_quote(venv));
+    if let Some(version) = python_version {
+        let (major, minor, patch) = dsdk_cli::config::parse_python_version_pin(version)?;
+        let expected = match patch {
+            Some(patch) => format!("({}, {}, {})", major, minor, patch),
+            None => format!("({}, {})", major, minor),
+        };
+        let match_expression = match patch {
+            Some(_) => "actual == expected",
+            None => "actual[:2] == expected",
+        };
+        let activate = format!(
+            "if \"$_cim_venv/bin/python3\" -c 'import sys; actual=(sys.version_info.major, sys.version_info.minor, sys.version_info.micro); expected={expected}; raise SystemExit(0 if sys.version_info.releaselevel == \"final\" and {match_expression} else 1)' >/dev/null 2>&1 ; then\n      . \"$_cim_venv/bin/activate\"\n    else\n      echo \"CIM: $_cim_venv does not use required Python {version}; run cim install pip --force\" >&2\n    fi"
+        );
+        if symlink {
+            Ok(format!(
+                "{venv_assignment}if [ -L \"$_cim_venv\" ] ; then\n  _venv_target=\"$(readlink \"$_cim_venv\")\"\n  case \"$_venv_target\" in\n    /*) ;;\n    *) _venv_target=\"$(cd \"$(dirname \"$_cim_venv\")\" && pwd)/$_venv_target\" ;;\n  esac\n  if [ ! -d \"$_venv_target\" ] ; then\n    echo 'CIM: Python {version} environment is missing; run cim install pip --symlink' >&2\n  else\n    {activate}\n  fi\nelif [ ! -d \"$_cim_venv\" ] ; then\n  echo 'CIM: Python {version} environment is missing; run cim install pip' >&2\nelse\n  {activate}\nfi\n"
+            ))
+        } else {
+            Ok(format!(
+                "{venv_assignment}if [ ! -d \"$_cim_venv\" ] ; then\n  echo 'CIM: Python {version} environment is missing; run cim install pip' >&2\nelse\n  {activate}\nfi\n"
+            ))
+        }
+    } else if symlink {
+        Ok(format!(
+            "{venv_assignment}if [ -L \"$_cim_venv\" ] ; then\n  _venv_target=\"$(readlink \"$_cim_venv\")\"\n  case \"$_venv_target\" in\n    /*) ;;\n    *) _venv_target=\"$(cd \"$(dirname \"$_cim_venv\")\" && pwd)/$_venv_target\" ;;\n  esac\n  if [ ! -d \"$_venv_target\" ] ; then\n    python3 -m venv \"$_venv_target\"\n  fi\nelif [ ! -d \"$_cim_venv\" ] ; then\n  python3 -m venv \"$_cim_venv\"\nfi\n. \"$_cim_venv/bin/activate\"\n"
+        ))
+    } else {
+        Ok(format!(
+            "{venv_assignment}if [ ! -d \"$_cim_venv\" ] ; then\n  python3 -m venv \"$_cim_venv\"\nfi\n. \"$_cim_venv/bin/activate\"\n"
+        ))
+    }
+}
+
+fn render_legacy_direnv_content(venv: &str, symlink: bool) -> String {
+    if symlink {
         format!(
             "if [ -L \"{venv}\" ] ; then\n  _venv_target=\"$(readlink \"{venv}\")\"\n  case \"$_venv_target\" in\n    /*) ;;\n    *) _venv_target=\"$(cd \"$(dirname \"{venv}\")\" && pwd)/$_venv_target\" ;;\n  esac\n  if [ ! -d \"$_venv_target\" ] ; then\n    python3 -m venv \"$_venv_target\"\n  fi\nelif [ ! -d \"{venv}\" ] ; then\n  python3 -m venv {venv}\nfi\n. {venv}/bin/activate\n"
         )
@@ -954,8 +1034,72 @@ pub(crate) fn setup_direnv(
         format!(
             "if [ ! -d \"{venv}\" ] ; then\n  python3 -m venv {venv}\nfi\n. {venv}/bin/activate\n"
         )
-    };
-    std::fs::write(workspace_path.join(".envrc"), &envrc_content)?;
+    }
+}
+
+pub(crate) fn workspace_direnv_file_is_refreshable(
+    workspace_path: &Path,
+    venv: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    match dsdk_cli::workspace::workspace_marker_direnv_ownership(workspace_path)? {
+        Some(managed) => Ok(managed),
+        None => {
+            let current = std::fs::read_to_string(workspace_path.join(".envrc"))?;
+            Ok(current == render_legacy_direnv_content(venv, false)
+                || current == render_legacy_direnv_content(venv, true))
+        }
+    }
+}
+
+pub(crate) fn setup_direnv(
+    workspace_path: &std::path::Path,
+    direnv_cfg: &dsdk_cli::config::DirenvConfig,
+    symlink: bool,
+    python_version: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let envrc_content =
+        render_direnv_content(direnv_cfg.venv_path_or_default(), symlink, python_version)?;
+    let envrc_path = workspace_path.join(".envrc");
+    let marker_path = workspace_path.join(dsdk_cli::workspace::WORKSPACE_MARKER_FILE);
+    if envrc_path.exists() && !marker_path.exists() {
+        return Err(format!(
+            "{} already exists and is not marked as CIM-managed",
+            envrc_path.display()
+        )
+        .into());
+    }
+    if envrc_path.exists()
+        && marker_path.exists()
+        && !workspace_direnv_file_is_refreshable(workspace_path, direnv_cfg.venv_path_or_default())?
+    {
+        return Err(format!(
+            "{} is user-managed and will not be overwritten",
+            envrc_path.display()
+        )
+        .into());
+    }
+
+    let previous_envrc = envrc_path
+        .exists()
+        .then(|| std::fs::read_to_string(&envrc_path))
+        .transpose()?;
+    std::fs::write(&envrc_path, &envrc_content)?;
+    if marker_path.exists() {
+        if let Err(e) = dsdk_cli::workspace::mark_direnv_file_managed(workspace_path) {
+            let rollback_result = match previous_envrc {
+                Some(content) => std::fs::write(&envrc_path, content).map_err(|rollback| {
+                    format!("Failed to restore {}: {rollback}", envrc_path.display())
+                }),
+                None => std::fs::remove_file(&envrc_path).map_err(|rollback| {
+                    format!("Failed to remove {}: {rollback}", envrc_path.display())
+                }),
+            };
+            if let Err(rollback) = rollback_result {
+                return Err(format!("{e}; {rollback}").into());
+            }
+            return Err(e);
+        }
+    }
 
     // Trust the workspace with direnv (best-effort; direnv may not be installed yet).
     let _ = std::process::Command::new("direnv")
@@ -1024,6 +1168,7 @@ pub(crate) fn resolve_workspace_path(
 /// resolve any URL-relative copy_files/YAML references later.
 struct ResolvedTargetConfig {
     config_path: PathBuf,
+    manifest_path: Option<PathBuf>,
     config_url: Option<String>,
     is_remote_git_source: bool,
     resolved_source_path: Option<String>,
@@ -1083,9 +1228,16 @@ fn resolve_target_config_path(
     user_config: Option<&config::UserConfig>,
 ) -> Result<ResolvedTargetConfig, ()> {
     if is_url(&config.target) {
+        if config.manifest_path.is_some() {
+            messages::error(
+                "--manifest-path cannot be used when --target is a URL to an sdk.yml; pass the repository with --source",
+            );
+            return Err(());
+        }
         return match resolve_target_config(&config.target, &PathBuf::new()) {
             Ok(path) => Ok(ResolvedTargetConfig {
                 config_path: path,
+                manifest_path: None,
                 config_url: Some(config.target.clone()),
                 is_remote_git_source: false,
                 resolved_source_path: None,
@@ -1101,6 +1253,7 @@ fn resolve_target_config_path(
         &config.target,
         config.version.as_deref(),
         sources,
+        ManifestSelection::from_override(config.manifest_path.as_deref()),
         None, // Use tempfile with mem::forget for init
     ) {
         Ok(resolved) => {
@@ -1128,6 +1281,7 @@ fn resolve_target_config_path(
             ));
             Ok(ResolvedTargetConfig {
                 config_path: resolved.config_path,
+                manifest_path: Some(resolved.manifest_path),
                 config_url: None,
                 is_remote_git_source: resolved.is_git_source,
                 resolved_source_path: Some(resolved.source_path),
@@ -1349,6 +1503,7 @@ fn populate_workspace_files(
 struct MarkerParams<'a> {
     workspace_path: &'a Path,
     config_path: &'a Path,
+    manifest_path: Option<&'a Path>,
     mirror_path: &'a Path,
     target: &'a str,
     version: Option<&'a str>,
@@ -1379,11 +1534,16 @@ fn create_marker_and_get_skip_mirror(params: MarkerParams<'_>) -> Result<bool, (
         workspace_path: params.workspace_path,
         config_name: SDK_CONFIG_FILE,
         original_config_path: params.config_path,
+        manifest_path: if params.is_remote_git_source {
+            params.manifest_path
+        } else {
+            None
+        },
         mirror_path: params.mirror_path,
         original_identifier: Some(params.target),
         target_version: params.version,
         skip_mirror,
-        source_url: if params.is_remote_git_source {
+        source_path: if params.is_remote_git_source {
             params.resolved_source_path
         } else {
             None
@@ -1630,7 +1790,12 @@ fn run_install_steps(params: InstallStepsParams<'_>) {
 fn setup_direnv_if_used(sdk_config: &config::SdkConfig, workspace_path: &Path, symlink: bool) {
     if let Some(direnv_cfg) = sdk_config.direnv() {
         if direnv_cfg.used {
-            if let Err(e) = setup_direnv(workspace_path, direnv_cfg, symlink) {
+            if let Err(e) = setup_direnv(
+                workspace_path,
+                direnv_cfg,
+                symlink,
+                sdk_config.python_version(),
+            ) {
                 messages::info(&format!("Note: direnv setup encountered an issue: {}", e));
             }
         }
@@ -1638,7 +1803,7 @@ fn setup_direnv_if_used(sdk_config: &config::SdkConfig, workspace_path: &Path, s
 }
 
 /// Initialize a new workspace
-pub(crate) fn handle_init_command(config: InitConfig) {
+pub(crate) fn handle_init_command(config: InitConfig) -> bool {
     // Start background version check so it runs concurrently with the rest of init
     let version_check = spawn_version_check();
 
@@ -1653,7 +1818,7 @@ pub(crate) fn handle_init_command(config: InitConfig) {
     );
 
     let Ok(resolved) = resolve_target_config_path(&config, &sources, user_config.as_ref()) else {
-        return;
+        return false;
     };
 
     let Ok(extends_resolution) = load_and_prepare_sdk_config(
@@ -1663,7 +1828,7 @@ pub(crate) fn handle_init_command(config: InitConfig) {
         user_config.as_ref(),
         config.verbose,
     ) else {
-        return;
+        return false;
     };
     let mut sdk_config = extends_resolution.merged;
 
@@ -1678,7 +1843,7 @@ pub(crate) fn handle_init_command(config: InitConfig) {
             }
             Err(e) => {
                 messages::error(&e);
-                return;
+                return false;
             }
         }
     } else {
@@ -1703,7 +1868,7 @@ pub(crate) fn handle_init_command(config: InitConfig) {
     );
 
     if prepare_workspace_directory(&workspace_path, config.force).is_err() {
-        return;
+        return false;
     }
 
     let Ok(dest_config_path) = populate_workspace_files(
@@ -1712,12 +1877,13 @@ pub(crate) fn handle_init_command(config: InitConfig) {
         &resolved.config_path,
         resolved.config_url.as_deref(),
     ) else {
-        return;
+        return false;
     };
 
     let Ok(skip_mirror) = create_marker_and_get_skip_mirror(MarkerParams {
         workspace_path: &workspace_path,
         config_path: &resolved.config_path,
+        manifest_path: resolved.manifest_path.as_deref(),
         mirror_path: &mirror_path,
         target: &config.target,
         version: config.version.as_deref(),
@@ -1729,7 +1895,7 @@ pub(crate) fn handle_init_command(config: InitConfig) {
         no_mirror_flag: config.no_mirror,
         user_config: user_config.as_ref(),
     }) else {
-        return;
+        return false;
     };
 
     // Create filtered config based on match pattern
@@ -1768,6 +1934,13 @@ pub(crate) fn handle_init_command(config: InitConfig) {
         std::process::exit(1);
     }
 
+    if let Err(e) =
+        dsdk_cli::workspace::sync_python_version_file(&workspace_path, sdk_config.python_version())
+    {
+        messages::error(&e.to_string());
+        return false;
+    }
+
     messages::success(&format!(
         "Workspace initialized successfully at: {}",
         workspace_path.display()
@@ -1803,6 +1976,7 @@ pub(crate) fn handle_init_command(config: InitConfig) {
 
     // Print any available update notice after the main work is done
     crate::version::print_update_notice(version_check);
+    true
 }
 
 /// Temporary struct to hold filtered git configurations for operations
@@ -2124,8 +2298,9 @@ fn strip_removed_install_refs_from_target(
 /// carries enough fields to drive git cloning), this is safe to pass into
 /// `generate_makefile_content` without silently dropping Makefile sections.
 ///
-/// Also prunes `install:` steps whose `depends_on_gits` names a git that
-/// didn't survive filtering (cascading through `depends_on` chains, see
+/// Also prunes `install:` steps whose `os:` doesn't match the host or whose
+/// `depends_on_gits` names a git that didn't survive filtering (cascading
+/// through `depends_on` chains, see
 /// `filter_install_configs_by_gits`), and strips any now-dangling
 /// `install-<name>` reference left behind in `envsetup`/`build`/`test`/
 /// `clean`/`flash`/`help`'s `depends_on` or in a git's `build_depends_on` --
@@ -2149,9 +2324,15 @@ pub(crate) fn filtered_sdk_config_for_makefile(
     let git_names: std::collections::HashSet<&str> =
         filtered.gits.iter().map(|g| g.name.as_str()).collect();
     let installs_before = sdk_config.install.clone().unwrap_or_default();
-    filtered.install = filtered
-        .install
-        .map(|installs| filter_install_configs_by_gits(&installs, &git_names));
+    let host_info = dsdk_cli::host::detect_host_info();
+    filtered.install = filtered.install.map(|installs| {
+        let host_installs: Vec<config::InstallConfig> =
+            dsdk_cli::host::applicable_entries(&installs, &host_info, "install step", |i| &i.name)
+                .into_iter()
+                .cloned()
+                .collect();
+        filter_install_configs_by_gits(&host_installs, &git_names)
+    });
 
     let surviving_install_refs: std::collections::HashSet<String> = filtered
         .install
@@ -2188,8 +2369,9 @@ pub(crate) fn filtered_sdk_config_for_makefile(
 
 /// List available targets from either a local directory or git repository
 pub(crate) fn list_targets_from_source(source_path: &str) -> Result<Vec<String>, anyhow::Error> {
-    if is_url(source_path) {
-        // For git URLs, we need to create a temporary shallow clone to list targets
+    if is_git_source(source_path) {
+        // For git sources (URLs, file://, bare repos), create a temporary
+        // shallow clone to list targets
         list_targets_from_git_repo(source_path)
     } else {
         // Local directory approach
@@ -2213,7 +2395,7 @@ pub(crate) fn list_targets_from_git_repo(git_url: &str) -> Result<Vec<String>, a
         return Err(anyhow::anyhow!("Git clone failed: {}", clone_result.stderr));
     }
 
-    // Reuse the shared targets directory scanner
+    // Reuse the shared target discovery
     list_available_targets(temp_path)
 }
 
@@ -2222,8 +2404,9 @@ pub(crate) fn list_target_versions(
     source_path: &str,
     target_name: &str,
 ) -> Result<Vec<String>, anyhow::Error> {
-    if is_url(source_path) {
-        // Use git ls-remote to list branches and tags
+    if is_git_source(source_path) {
+        // Use git ls-remote to list branches and tags (works for remote
+        // URLs, file:// URLs and bare repository paths alike)
         let refs = git_operations::ls_remote(source_path, true, true)?;
 
         let mut versions = Vec::new();
@@ -2238,6 +2421,12 @@ pub(crate) fn list_target_versions(
             } else {
                 continue;
             };
+
+            // Skip peeled annotated-tag entries ("<tag>^{}") so each tag is
+            // listed once
+            if name.ends_with("^{}") {
+                continue;
+            }
 
             // Filter for branches/tags starting with target prefix
             if name.starts_with(&target_prefix) {
@@ -2321,6 +2510,29 @@ mod tests {
         (temp_dir, workspace_path)
     }
 
+    fn write_test_workspace_marker(workspace_path: &Path, direnv_file_managed: Option<bool>) {
+        let ownership = direnv_file_managed
+            .map(|managed| format!("direnv_file_managed: {managed}\n"))
+            .unwrap_or_default();
+        fs::write(
+            workspace_path.join(".workspace"),
+            format!(
+                "workspace_version: '1'\n\
+                 created_at: '0'\n\
+                 config_file: sdk.yml\n\
+                 target: test\n\
+                 target_version: latest\n\
+                 config_sha256: test\n\
+                 mirror_path: /tmp/mirror\n\
+                 cim_version: test\n\
+                 cim_sha256: test\n\
+                 cim_commit: test\n\
+                 {ownership}"
+            ),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn test_setup_direnv_non_symlink_content() {
         let (_temp_dir, workspace_path) = create_test_workspace();
@@ -2329,13 +2541,14 @@ mod tests {
             venv_path: None,
         };
 
-        setup_direnv(&workspace_path, &direnv_cfg, false).expect("Failed to write .envrc");
+        setup_direnv(&workspace_path, &direnv_cfg, false, None).expect("Failed to write .envrc");
 
         let envrc =
             fs::read_to_string(workspace_path.join(".envrc")).expect("Failed to read .envrc");
-        assert!(envrc.contains("if [ ! -d \".venv\" ] ; then"));
-        assert!(envrc.contains("python3 -m venv .venv"));
-        assert!(envrc.contains(". .venv/bin/activate"));
+        assert!(envrc.contains("_cim_venv='.venv'"));
+        assert!(envrc.contains("if [ ! -d \"$_cim_venv\" ] ; then"));
+        assert!(envrc.contains("python3 -m venv \"$_cim_venv\""));
+        assert!(envrc.contains(". \"$_cim_venv/bin/activate\""));
         assert!(!envrc.contains("readlink"));
     }
 
@@ -2347,14 +2560,180 @@ mod tests {
             venv_path: Some(".venv".to_string()),
         };
 
-        setup_direnv(&workspace_path, &direnv_cfg, true).expect("Failed to write .envrc");
+        setup_direnv(&workspace_path, &direnv_cfg, true, None).expect("Failed to write .envrc");
 
         let envrc =
             fs::read_to_string(workspace_path.join(".envrc")).expect("Failed to read .envrc");
-        assert!(envrc.contains("if [ -L \".venv\" ] ; then"));
-        assert!(envrc.contains("readlink \".venv\""));
+        assert!(envrc.contains("if [ -L \"$_cim_venv\" ] ; then"));
+        assert!(envrc.contains("readlink \"$_cim_venv\""));
         assert!(envrc.contains("python3 -m venv \"$_venv_target\""));
-        assert!(envrc.contains(". .venv/bin/activate"));
+        assert!(envrc.contains(". \"$_cim_venv/bin/activate\""));
+    }
+
+    #[test]
+    fn test_setup_direnv_pinned_python_never_creates_host_venv() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+
+        setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13"))
+            .expect("Failed to write .envrc");
+
+        let envrc =
+            fs::read_to_string(workspace_path.join(".envrc")).expect("Failed to read .envrc");
+        assert!(envrc.contains("Python 3.13 environment is missing"));
+        assert!(envrc.contains("run cim install pip"));
+        assert!(envrc.contains("actual[:2] == expected"));
+        assert!(envrc.contains("does not use required Python 3.13"));
+        assert!(!envrc.contains("python3 -m venv"));
+        #[cfg(unix)]
+        assert!(
+            std::process::Command::new("sh")
+                .args(["-n", ".envrc"])
+                .current_dir(&workspace_path)
+                .status()
+                .expect("sh should be available")
+                .success(),
+            "generated .envrc should be valid POSIX shell"
+        );
+    }
+
+    #[test]
+    fn test_setup_direnv_preserves_unowned_existing_file() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+        let envrc_path = workspace_path.join(".envrc");
+        fs::write(&envrc_path, "user configuration\n").unwrap();
+
+        let err = setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13")).unwrap_err();
+
+        assert!(err.to_string().contains("not marked as CIM-managed"));
+        assert_eq!(
+            fs::read_to_string(envrc_path).unwrap(),
+            "user configuration\n"
+        );
+    }
+
+    #[test]
+    fn test_setup_direnv_migrates_exact_legacy_content() {
+        for symlink in [false, true] {
+            let (_temp_dir, workspace_path) = create_test_workspace();
+            let direnv_cfg = DirenvConfig {
+                used: true,
+                venv_path: None,
+            };
+            write_test_workspace_marker(&workspace_path, None);
+            let envrc_path = workspace_path.join(".envrc");
+            fs::write(&envrc_path, render_legacy_direnv_content(".venv", symlink)).unwrap();
+
+            setup_direnv(&workspace_path, &direnv_cfg, symlink, Some("3.13")).unwrap();
+
+            let envrc = fs::read_to_string(envrc_path).unwrap();
+            assert!(envrc.contains("Python 3.13 environment is missing"));
+            assert!(!envrc.contains("python3 -m venv"));
+            assert!(dsdk_cli::workspace::workspace_marker_manages_direnv(&workspace_path).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_setup_direnv_preserves_edited_legacy_content() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+        write_test_workspace_marker(&workspace_path, None);
+        let envrc_path = workspace_path.join(".envrc");
+        let mut envrc = render_legacy_direnv_content(".venv", false);
+        envrc.push_str("export USER_SETTING=1\n");
+        fs::write(&envrc_path, &envrc).unwrap();
+
+        let err = setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13")).unwrap_err();
+
+        assert!(err.to_string().contains("user-managed"));
+        assert_eq!(fs::read_to_string(envrc_path).unwrap(), envrc);
+        assert!(!dsdk_cli::workspace::workspace_marker_manages_direnv(&workspace_path).unwrap());
+    }
+
+    #[test]
+    fn test_setup_direnv_honors_explicit_unmanaged_marker() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+        write_test_workspace_marker(&workspace_path, Some(false));
+        let envrc_path = workspace_path.join(".envrc");
+        let envrc = render_legacy_direnv_content(".venv", false);
+        fs::write(&envrc_path, &envrc).unwrap();
+
+        let err = setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13")).unwrap_err();
+
+        assert!(err.to_string().contains("user-managed"));
+        assert_eq!(fs::read_to_string(envrc_path).unwrap(), envrc);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_setup_direnv_restores_legacy_file_when_marker_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+        write_test_workspace_marker(&workspace_path, None);
+        let marker_path = workspace_path.join(".workspace");
+        let envrc_path = workspace_path.join(".envrc");
+        let legacy_envrc = render_legacy_direnv_content(".venv", false);
+        fs::write(&envrc_path, &legacy_envrc).unwrap();
+        fs::set_permissions(&marker_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let err = setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13")).unwrap_err();
+
+        assert_eq!(fs::read_to_string(envrc_path).unwrap(), legacy_envrc);
+        assert!(
+            err.to_string().contains("Permission denied"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_setup_direnv_pinned_rejects_mismatched_venv() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let bin_dir = workspace_path.join(".venv/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_python = bin_dir.join("python3");
+        fs::write(&fake_python, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&fake_python, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(bin_dir.join("activate"), "export CIM_TEST_ACTIVATED=1\n").unwrap();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+
+        setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13"))
+            .expect("Failed to write .envrc");
+        let output = std::process::Command::new("sh")
+            .args(["-c", ". ./.envrc; printf '%s' \"${CIM_TEST_ACTIVATED:-}\""])
+            .current_dir(&workspace_path)
+            .output()
+            .unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("does not use required Python 3.13")
+        );
     }
 
     // Test cases for the new list-targets command functionality
@@ -2453,6 +2832,7 @@ mod tests {
             &git_repo_dir.to_string_lossy(),
             "nonexistent-target",
             None,
+            ManifestSelection::Discover,
             None,
         );
         // This should fail since it's not a real git repo, but the error should be about clone
@@ -2466,6 +2846,160 @@ mod tests {
             "Expected clone-related error, got: {}",
             error_msg
         );
+    }
+
+    #[test]
+    fn test_manifest_path_with_url_target_is_rejected() {
+        let config = InitConfig {
+            target: "https://example.com/org/repo/raw/main/sdk.yml".to_string(),
+            source: None,
+            manifest_path: Some(PathBuf::from("other/sdk.yml")),
+            version: None,
+            workspace: None,
+            no_mirror: true,
+            mirror: None,
+            force: false,
+            match_pattern: None,
+            include_group: None,
+            exclude_group: None,
+            verbose: false,
+            install: false,
+            full: false,
+            no_sudo: false,
+            symlink: false,
+            yes: true,
+            _cert_validation: None,
+        };
+        assert!(resolve_target_config_path(&config, &[], None).is_err());
+    }
+
+    #[test]
+    fn test_resolve_target_config_from_git_uses_project_manifest_and_override() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let repo_path = workspace_path.join("project-repo");
+        fs::create_dir_all(&repo_path).unwrap();
+        git_operations::init_repo(&repo_path, false).unwrap();
+        git_operations::config(&repo_path, "user.email", "test@example.com").unwrap();
+        git_operations::config(&repo_path, "user.name", "Test User").unwrap();
+
+        for path in ["cim/sdk.yml", "custom/sdk.yml"] {
+            let manifest_path = repo_path.join(path);
+            fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+            fs::write(&manifest_path, format!("gits: []\n# source: {path}\n")).unwrap();
+        }
+        fs::write(
+            repo_path.join(SDK_CONFIG_FILE),
+            "gits: []\n# source: root\n",
+        )
+        .unwrap();
+        fs::write(repo_path.join("cim/patch.txt"), "patch").unwrap();
+        fs::write(
+            repo_path.join(".cim.yml"),
+            "targets:\n  project: cim/sdk.yml\n",
+        )
+        .unwrap();
+        git_operations::add_files(&repo_path, &["."]).unwrap();
+        git_operations::commit(&repo_path, "Add project manifests").unwrap();
+
+        let source = repo_path.to_string_lossy().to_string();
+        let pointed_manifest = resolve_target_config_from_git(
+            &source,
+            "project",
+            None,
+            ManifestSelection::Discover,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pointed_manifest.manifest_path, PathBuf::from("cim/sdk.yml"));
+        assert!(pointed_manifest.config_path.exists());
+        assert_eq!(
+            fs::read_to_string(
+                pointed_manifest
+                    .config_path
+                    .parent()
+                    .unwrap()
+                    .join("patch.txt")
+            )
+            .unwrap(),
+            "patch"
+        );
+
+        let overridden_manifest = resolve_target_config_from_git(
+            &source,
+            "project",
+            None,
+            ManifestSelection::Explicit(Path::new("custom/sdk.yml")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            overridden_manifest.manifest_path,
+            PathBuf::from("custom/sdk.yml")
+        );
+        let content = fs::read_to_string(overridden_manifest.config_path).unwrap();
+        assert!(content.contains("# source: custom/sdk.yml"));
+
+        let root_manifest = resolve_target_config_from_git(
+            &source,
+            "project",
+            None,
+            ManifestSelection::Explicit(Path::new(SDK_CONFIG_FILE)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(root_manifest.manifest_path, PathBuf::from(SDK_CONFIG_FILE));
+        assert!(!root_manifest
+            .config_path
+            .parent()
+            .unwrap()
+            .join(".git")
+            .exists());
+    }
+
+    #[test]
+    fn test_project_targets_map_listing_and_resolution() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let repo_path = workspace_path.join("project-repo");
+        fs::create_dir_all(&repo_path).unwrap();
+        git_operations::init_repo(&repo_path, false).unwrap();
+        git_operations::config(&repo_path, "user.email", "test@example.com").unwrap();
+        git_operations::config(&repo_path, "user.name", "Test User").unwrap();
+        for path in ["boards/h7/sdk.yml", "tools/docs/sdk.yml"] {
+            let manifest = repo_path.join(path);
+            fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            fs::write(&manifest, "gits: []\n").unwrap();
+        }
+        fs::write(
+            repo_path.join(".cim.yml"),
+            "targets:\n  h7: boards/h7/sdk.yml\n  docs: tools/docs/sdk.yml\n",
+        )
+        .unwrap();
+        git_operations::add_files(&repo_path, &["."]).unwrap();
+        git_operations::commit(&repo_path, "Add project manifests").unwrap();
+
+        let source = repo_path.to_string_lossy().to_string();
+        assert_eq!(list_targets_from_source(&source).unwrap(), ["docs", "h7"]);
+
+        let resolved = resolve_target_from_sources(
+            "docs",
+            None,
+            std::slice::from_ref(&source),
+            ManifestSelection::Discover,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.manifest_path, PathBuf::from("tools/docs/sdk.yml"));
+
+        let err = resolve_target_from_sources(
+            "unknown",
+            None,
+            std::slice::from_ref(&source),
+            ManifestSelection::Discover,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("available targets: docs, h7"), "{err}");
     }
 
     #[test]
@@ -2850,6 +3384,7 @@ gits:
             sentinel: None,
             commands: None,
             depends_on_gits: depends_on_gits.map(|v| v.into_iter().map(String::from).collect()),
+            os: None,
         }
     }
 
@@ -3030,6 +3565,44 @@ gits:
              but the (now also gone) zephyr git name is left untouched -- \
              build_depends_on validation runs pre-filter, this only guards \
              the install-side dangling reference"
+        );
+    }
+
+    #[test]
+    fn test_filtered_sdk_config_for_makefile_drops_install_steps_for_other_os() {
+        let host_os = dsdk_cli::host::detect_host_info().os;
+        let any_os = install_step("any-os", None, None);
+        let mut this_os = install_step("this-os", None, None);
+        this_os.os = Some(host_os);
+        let mut other_os = install_step("other-os", None, None);
+        other_os.os = Some("not-a-real-os".to_string());
+        let needs_other_os = install_step("needs-other-os", Some(vec!["other-os"]), None);
+
+        let mut sdk_config = config::SdkConfig {
+            install: Some(vec![any_os, this_os, other_os, needs_other_os]),
+            ..Default::default()
+        };
+        sdk_config.envsetup = Some(config::SdkTarget::CommandsWithDeps {
+            commands: vec![],
+            depends_on: Some(vec![
+                "install-other-os".to_string(),
+                "install-this-os".to_string(),
+            ]),
+        });
+
+        let filtered = filtered_sdk_config_for_makefile(&sdk_config, &None, &[], &[]);
+
+        let install_names: Vec<&str> = filtered
+            .install
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect();
+        assert_eq!(install_names, vec!["any-os", "this-os"]);
+        assert_eq!(
+            filtered.envsetup.unwrap().depends_on().unwrap().to_vec(),
+            vec!["install-this-os".to_string()]
         );
     }
 
@@ -3228,6 +3801,42 @@ gits:
             .unwrap()
             .dest_subdir;
         assert_eq!(ancestor_subdir, Some(OVERLAYS_DIR));
+    }
+
+    #[test]
+    fn test_resolve_extends_chain_base_resolved_through_project_members() {
+        let (_temp_dir, root) = create_test_workspace();
+        let write = |rel: &str, content: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        };
+        write(".cim.yml", "members: [\"platforms/*\", \"products/*\"]\n");
+        write(
+            "platforms/base/sdk.yml",
+            "gits:\n  - name: zephyr\n    url: https://example.com/zephyr.git\n    commit: v4.4.0\n",
+        );
+        write(
+            "products/drone/sdk.yml",
+            "gits:\n  - name: camera\n    url: https://example.com/camera.git\n    commit: main\nextends: base\n",
+        );
+
+        let config_path =
+            root.join(resolve_manifest_path(&root, "drone", ManifestSelection::Discover).unwrap());
+        let sources = vec![root.to_string_lossy().to_string()];
+        let resolution = resolve_extends_chain_from_source(&config_path, "drone", &sources)
+            .expect("base should resolve through .cim.yml members");
+
+        let names: Vec<&str> = resolution
+            .merged
+            .gits
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect();
+        assert!(
+            names.contains(&"zephyr") && names.contains(&"camera"),
+            "{names:?}"
+        );
     }
 
     #[test]

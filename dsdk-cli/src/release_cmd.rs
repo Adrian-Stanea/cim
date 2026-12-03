@@ -10,17 +10,15 @@
 // limitations under the License.
 
 use dsdk_cli::download::{
-    compute_file_sha256, copy_single_file, download_file_with_cache, generate_cache_path,
-    DownloadConfig,
+    compute_file_sha256, copy_single_file, download_file_with_cache, expand_glob_pattern,
+    generate_cache_path, has_wildcards, DownloadConfig,
 };
 use dsdk_cli::workspace::{
     copy_dir_recursive, expand_env_vars, expand_manifest_vars_in_config, is_url,
     load_config_with_user_overrides, require_workspace_config,
-    resolve_config_source_dir_from_marker, resolve_mirror,
+    resolve_config_source_dir_from_marker, resolve_mirror, SDK_CONFIG_FILE,
 };
 
-#[cfg(test)]
-use dsdk_cli::workspace::SDK_CONFIG_FILE;
 use dsdk_cli::{config, git_operations, messages};
 use regex::Regex;
 use std::collections::HashSet;
@@ -1378,10 +1376,10 @@ pub(crate) fn handle_toolchains_hash_command(
     let mirror_path = resolve_mirror(None);
 
     // Filter toolchains to only those applicable to this host
-    let host_info = dsdk_cli::toolchain_manager::detect_host_info();
+    let host_info = dsdk_cli::host::detect_host_info();
     let applicable: Vec<_> = toolchains
         .iter()
-        .filter(|tc| dsdk_cli::toolchain_manager::is_toolchain_applicable(tc, &host_info))
+        .filter(|tc| dsdk_cli::host::is_applicable(*tc, &host_info))
         .collect();
 
     if applicable.is_empty() {
@@ -1439,15 +1437,14 @@ fn filter_copy_files(
     copy_files: &[config::CopyFileConfig],
     file_filter: Option<&str>,
 ) -> Vec<config::CopyFileConfig> {
-    if let Some(filter) = file_filter {
-        copy_files
-            .iter()
-            .filter(|cf| cf.dest.contains(filter) || cf.source.contains(filter))
-            .cloned()
-            .collect()
-    } else {
-        copy_files.to_vec()
-    }
+    let host_info = dsdk_cli::host::detect_host_info();
+    dsdk_cli::host::applicable_entries(copy_files, &host_info, "copy_files entry", |cf| &cf.dest)
+        .into_iter()
+        .filter(|cf| {
+            file_filter.is_none_or(|filter| cf.dest.contains(filter) || cf.source.contains(filter))
+        })
+        .cloned()
+        .collect()
 }
 
 struct SyncFilesContext<'a> {
@@ -1457,6 +1454,60 @@ struct SyncFilesContext<'a> {
     mode_str: &'a str,
     dry_run: bool,
     force: bool,
+}
+
+fn resolve_local_extends_copy_file_sources(
+    sdk_config: &mut config::SdkConfig,
+    config_source_dir: &Path,
+) -> Result<(), String> {
+    let Some(targets_dir) = config_source_dir.parent() else {
+        return Ok(());
+    };
+    if targets_dir.file_name().and_then(|name| name.to_str()) != Some("targets") {
+        return Ok(());
+    }
+    let Some(source_root) = targets_dir.parent() else {
+        return Ok(());
+    };
+
+    let source_config_path = config_source_dir.join(SDK_CONFIG_FILE);
+    let target = config_source_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            format!(
+                "Could not determine target name from {}",
+                config_source_dir.display()
+            )
+        })?;
+    let source_config = config::load_config(&source_config_path)
+        .map_err(|e| format!("Failed to load {}: {}", source_config_path.display(), e))?;
+    if source_config.extends.is_none() {
+        return Ok(());
+    }
+    let sources = [source_root.to_string_lossy().into_owned()];
+    let mut source_resolution =
+        crate::init_cmd::resolve_extends_chain_from_source(&source_config_path, target, &sources)?;
+    expand_manifest_vars_in_config(&mut source_resolution.merged);
+
+    if let (Some(workspace_files), Some(source_files)) = (
+        sdk_config.copy_files.as_mut(),
+        source_resolution.merged.copy_files.as_ref(),
+    ) {
+        for workspace_file in workspace_files {
+            if is_url(&workspace_file.source) {
+                continue;
+            }
+            if let Some(source_file) = source_files
+                .iter()
+                .find(|source_file| source_file.dest == workspace_file.dest)
+            {
+                workspace_file.source.clone_from(&source_file.source);
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn report_dry_run_url_sync(
@@ -1591,35 +1642,70 @@ fn process_local_copy_file(
     counts: &mut SyncCounts,
 ) {
     let expanded_source = expand_env_vars(&copy_file.source);
-    let source_path = if Path::new(&expanded_source).is_absolute() {
-        PathBuf::from(&expanded_source)
+    let wildcard_source = has_wildcards(&expanded_source);
+    let sources = if wildcard_source {
+        match expand_glob_pattern(&expanded_source, ctx.config_source_dir) {
+            Ok(matches) if !matches.is_empty() => matches,
+            Ok(_) => {
+                messages::error(&format!("  No files matched pattern: {}", copy_file.source));
+                counts.failed += 1;
+                return;
+            }
+            Err(e) => {
+                messages::error(&format!(
+                    "  Failed to expand pattern {}: {}",
+                    copy_file.source, e
+                ));
+                counts.failed += 1;
+                return;
+            }
+        }
     } else {
-        ctx.config_source_dir.join(&expanded_source)
+        let source_path = if Path::new(&expanded_source).is_absolute() {
+            PathBuf::from(&expanded_source)
+        } else {
+            ctx.config_source_dir.join(&expanded_source)
+        };
+        if !source_path.exists() {
+            messages::error(&format!(
+                "  Source file does not exist: {}",
+                source_path.display()
+            ));
+            counts.failed += 1;
+            return;
+        }
+        vec![(source_path, PathBuf::new())]
     };
 
     let expanded_dest = expand_env_vars(&copy_file.dest);
-    let dest_path = ctx.workspace_path.join(&expanded_dest);
-
     messages::status(&format!(
         "{}Processing: {} -> {}",
         ctx.mode_str, copy_file.source, copy_file.dest
     ));
 
-    if !source_path.exists() {
-        messages::error(&format!(
-            "  Source file does not exist: {}",
-            source_path.display()
-        ));
-        counts.failed += 1;
-        return;
-    }
+    for (source_path, relative_path) in sources {
+        let dest_path = if wildcard_source {
+            ctx.workspace_path.join(&expanded_dest).join(relative_path)
+        } else {
+            ctx.workspace_path.join(&expanded_dest)
+        };
 
+        process_local_copy_match(copy_file, &source_path, &dest_path, ctx, counts);
+    }
+}
+
+fn process_local_copy_match(
+    copy_file: &config::CopyFileConfig,
+    source_path: &Path,
+    dest_path: &Path,
+    ctx: &SyncFilesContext,
+    counts: &mut SyncCounts,
+) {
     if ctx.dry_run {
         messages::status(&format!("  Would copy to: {}", dest_path.display()));
         counts.synced += 1;
         return;
     }
-
     // Check if destination exists and --force is not set
     if dest_path.exists() && !ctx.force {
         messages::info(&format!(
@@ -1632,7 +1718,7 @@ fn process_local_copy_file(
 
     // Handle directories
     if source_path.is_dir() {
-        match copy_dir_recursive(&source_path, &dest_path) {
+        match copy_dir_recursive(source_path, dest_path) {
             Ok(_) => {
                 messages::success(&format!("  Synced directory: {}", copy_file.dest));
                 counts.synced += 1;
@@ -1647,7 +1733,7 @@ fn process_local_copy_file(
         }
     } else {
         // Single file copy
-        match copy_single_file(&source_path, &dest_path, &copy_file.source, &copy_file.dest) {
+        match copy_single_file(source_path, dest_path, &copy_file.source, &copy_file.dest) {
             Ok(_) => {
                 messages::success(&format!("  Synced: {}", copy_file.dest));
                 counts.synced += 1;
@@ -1683,15 +1769,16 @@ pub(crate) fn handle_sync_files_hash_command(
     // Expand manifest ${{ VAR }} variables in copy_files source and dest
     expand_manifest_vars_in_config(&mut sdk_config);
 
-    // Get copy_files configuration
-    let Some(copy_files) = &sdk_config.copy_files else {
-        messages::status("No copy_files section found in sdk.yml");
-        return;
-    };
-
-    if copy_files.is_empty() {
-        messages::status("copy_files section is empty");
-        return;
+    match sdk_config.copy_files.as_ref() {
+        Some(copy_files) if !copy_files.is_empty() => {}
+        Some(_) => {
+            messages::status("copy_files section is empty");
+            return;
+        }
+        None => {
+            messages::status("No copy_files section found in sdk.yml");
+            return;
+        }
     }
 
     // Expand mirror path
@@ -1705,7 +1792,18 @@ pub(crate) fn handle_sync_files_hash_command(
     };
     // _temp_clone_dir must stay alive for the duration of the function
 
+    if let Err(e) = resolve_local_extends_copy_file_sources(&mut sdk_config, &config_source_dir) {
+        messages::error(&format!(
+            "Failed to resolve local copy_files sources: {}",
+            e
+        ));
+        std::process::exit(1);
+    }
+
     // Filter files if a specific filter is provided
+    let Some(copy_files) = sdk_config.copy_files.as_ref() else {
+        return;
+    };
     let files_to_process = filter_copy_files(copy_files, file_filter);
 
     if files_to_process.is_empty() {
@@ -2060,6 +2158,112 @@ gits:
         }
     }
 
+    #[test]
+    fn test_sync_copy_files_expands_wildcard_sources() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let source_dir = temp_dir.path().join("source");
+        let workspace_dir = temp_dir.path().join("workspace");
+        let patches_dir = source_dir.join("patches");
+        fs::create_dir_all(&patches_dir).expect("Failed to create patches directory");
+        fs::create_dir_all(&workspace_dir).expect("Failed to create workspace directory");
+        fs::write(patches_dir.join("one.patch"), "one").expect("Failed to write first patch");
+        fs::write(patches_dir.join("two.patch"), "two").expect("Failed to write second patch");
+
+        let copy_file = config::CopyFileConfig {
+            source: "patches/*.patch".to_string(),
+            dest: "patches/".to_string(),
+            cache: None,
+            symlink: None,
+            sha256: None,
+            post_data: None,
+            headers: None,
+            basic_auth: None,
+            os: None,
+        };
+        let ctx = SyncFilesContext {
+            workspace_path: &workspace_dir,
+            mirror_path: temp_dir.path(),
+            config_source_dir: &source_dir,
+            mode_str: "",
+            dry_run: false,
+            force: true,
+        };
+        let mut counts = SyncCounts::default();
+
+        process_local_copy_file(&copy_file, &ctx, &mut counts);
+
+        assert_eq!(counts.synced, 2);
+        assert_eq!(counts.failed, 0);
+        assert_eq!(
+            fs::read_to_string(workspace_dir.join("patches/one.patch"))
+                .expect("Failed to read copied patch"),
+            "one"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_dir.join("patches/two.patch"))
+                .expect("Failed to read copied patch"),
+            "two"
+        );
+    }
+
+    #[test]
+    fn test_sync_copy_files_resolves_inherited_local_sources() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let source_root = temp_dir.path().join("manifests");
+        let base_dir = source_root.join("targets/base");
+        let derived_dir = source_root.join("targets/derived");
+        let workspace_dir = temp_dir.path().join("workspace");
+        let overlays_dir = workspace_dir.join(dsdk_cli::workspace::OVERLAYS_DIR);
+        fs::create_dir_all(&base_dir).expect("Failed to create base target");
+        fs::create_dir_all(&derived_dir).expect("Failed to create derived target");
+        fs::create_dir_all(&overlays_dir).expect("Failed to create overlays directory");
+        fs::create_dir_all(&workspace_dir).expect("Failed to create workspace");
+        fs::write(base_dir.join("motd.txt"), "base message")
+            .expect("Failed to write base copy file");
+
+        let base_sdk = "gits: []\ncopy_files:\n  - source: motd.txt\n    dest: motd.txt\n";
+        let derived_sdk = "extends: base\ngits: []\n";
+        fs::write(base_dir.join(SDK_CONFIG_FILE), base_sdk).expect("Failed to write base config");
+        fs::write(derived_dir.join(SDK_CONFIG_FILE), derived_sdk)
+            .expect("Failed to write derived config");
+        fs::write(
+            overlays_dir.join(format!("base-{}", SDK_CONFIG_FILE)),
+            base_sdk,
+        )
+        .expect("Failed to write workspace base config");
+        let workspace_config = workspace_dir.join(SDK_CONFIG_FILE);
+        fs::write(&workspace_config, derived_sdk).expect("Failed to write workspace config");
+
+        let mut sdk_config = dsdk_cli::workspace::load_config_with_extends(&workspace_config)
+            .expect("Failed to load workspace config");
+        resolve_local_extends_copy_file_sources(&mut sdk_config, &derived_dir)
+            .expect("Failed to resolve inherited source");
+
+        let copy_file = &sdk_config.copy_files.as_ref().expect("Missing copy_files")[0];
+        assert_eq!(
+            copy_file.source,
+            base_dir.join("motd.txt").to_string_lossy()
+        );
+
+        let ctx = SyncFilesContext {
+            workspace_path: &workspace_dir,
+            mirror_path: temp_dir.path(),
+            config_source_dir: &derived_dir,
+            mode_str: "",
+            dry_run: false,
+            force: true,
+        };
+        let mut counts = SyncCounts::default();
+        process_local_copy_file(copy_file, &ctx, &mut counts);
+
+        assert_eq!(counts.synced, 1);
+        assert_eq!(counts.failed, 0);
+        assert_eq!(
+            fs::read_to_string(workspace_dir.join("motd.txt")).expect("Failed to read synced file"),
+            "base message"
+        );
+    }
+
     /// Verify that manifest variables are resolved in copy_files entries before
     /// sync-copy-files processes them, so ${{ VAR }} paths reach the file system
     /// layer already expanded.
@@ -2164,6 +2368,7 @@ gits:
             post_data: None,
             headers: None,
             basic_auth: None,
+            os: None,
         };
 
         let result = ensure_file_in_mirror(&copy_file, temp_dir.path(), mirror_dir.path());
@@ -2194,6 +2399,7 @@ gits:
             post_data: None,
             headers: None,
             basic_auth: None,
+            os: None,
         };
 
         let result = ensure_file_in_mirror(&copy_file, temp_dir.path(), mirror_dir.path());

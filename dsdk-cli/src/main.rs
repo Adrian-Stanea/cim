@@ -87,9 +87,10 @@ fn main() {
                 }
             };
 
-            handle_init_command(InitConfig {
+            if !handle_init_command(InitConfig {
                 target: target_name,
                 source: common.source.clone(),
+                manifest_path: common.manifest_path.clone(),
                 version: common.version.clone(),
                 workspace: common.workspace.clone(),
                 no_mirror: common.no_mirror,
@@ -105,12 +106,15 @@ fn main() {
                 symlink: *symlink,
                 yes: common.yes,
                 _cert_validation: common.cert_validation.as_deref(),
-            });
+            }) {
+                std::process::exit(1);
+            }
         }
         Commands::Bootstrap { target, common } => {
             handle_bootstrap_command(BootstrapConfig {
                 target: target.clone(),
                 source: common.source.clone(),
+                manifest_path: common.manifest_path.clone(),
                 version: common.version.clone(),
                 workspace: common.workspace.clone(),
                 no_mirror: common.no_mirror,
@@ -146,7 +150,7 @@ fn main() {
             verbose,
             cert_validation,
         } => {
-            handle_update_command(UpdateOptions {
+            if !handle_update_command(UpdateOptions {
                 no_mirror: *no_mirror,
                 mirror_override: mirror.clone(),
                 match_pattern: r#match.as_deref(),
@@ -155,7 +159,9 @@ fn main() {
                 all: *all,
                 verbose: *verbose,
                 _cert_validation: cert_validation.as_deref(),
-            });
+            }) {
+                std::process::exit(1);
+            }
         }
         Commands::Makefile {
             no_dividers,

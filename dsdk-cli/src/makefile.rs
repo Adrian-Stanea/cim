@@ -364,6 +364,20 @@ fn emit_workspace_and_manifest_vars<T: config::SdkConfigCore>(
     emit_manifest_variables(makefile, sdk_config);
 }
 
+/// Emit `.DEFAULT_GOAL := all` so that a bare `make` runs `all`.
+///
+/// Without it, GNU Make picks the first target it parses as the default
+/// goal. The `-include` directives are emitted before the high-level
+/// targets (so fragments can use the variables above them), which means
+/// the first target of the first included fragment (e.g. `foo-build`)
+/// would otherwise win over `all`. The assignment is emitted before the
+/// includes so a fragment can still deliberately override it.
+fn emit_default_goal(makefile: &mut String) {
+    makefile
+        .push_str("# Run 'all' on a bare 'make', even if included files define targets first\n");
+    makefile.push_str(".DEFAULT_GOAL := all\n\n");
+}
+
 /// Derive and emit the `makefile_include:` directives (explicit entries from
 /// sdk.yml plus auto-discovered per-git `.mk` fragments).
 ///
@@ -562,6 +576,7 @@ pub(crate) fn generate_makefile_content<T: config::SdkConfigCore>(
     let mut makefile = String::new();
 
     emit_workspace_and_manifest_vars(&mut makefile, sdk_config, dividers);
+    emit_default_goal(&mut makefile);
 
     // Derive include directives and exclusion list from the makefile_include config key.
     let exclude_names = emit_makefile_includes(&mut makefile, sdk_config, workspace_path, dividers);
@@ -1449,6 +1464,46 @@ mod tests {
     }
 
     #[test]
+    fn test_manifest_vars_dollar_escape() {
+        // `$$` in a variable value is a literal `$` for Make and must reach
+        // the Makefile as written, even when the name after it is a host
+        // env var that cim could expand.
+        std::env::set_var("CIM_TEST_MK_DOLLAR_ESCAPE", "/expanded");
+        let mut vars = std::collections::HashMap::new();
+        vars.insert("JOBS".to_string(), "-j$$(nproc)".to_string());
+        vars.insert(
+            "SHELL_REF".to_string(),
+            "$$CIM_TEST_MK_DOLLAR_ESCAPE/bin".to_string(),
+        );
+        vars.insert(
+            "SHELL_BRACED".to_string(),
+            "$${CIM_TEST_MK_DOLLAR_ESCAPE}/bin".to_string(),
+        );
+
+        let config = config::SdkConfig {
+            gits: vec![],
+            variables: Some(vars),
+            ..Default::default()
+        };
+
+        let makefile = generate_makefile_content(&config, false, None);
+
+        for line in [
+            "JOBS ?= -j$$(nproc)",
+            "SHELL_REF ?= $$CIM_TEST_MK_DOLLAR_ESCAPE/bin",
+            "SHELL_BRACED ?= $${CIM_TEST_MK_DOLLAR_ESCAPE}/bin",
+        ] {
+            assert!(
+                makefile.contains(line),
+                "Expected '{}', got:\n{}",
+                line,
+                makefile
+            );
+        }
+        assert!(!makefile.contains("/expanded"), "got:\n{}", makefile);
+    }
+
+    #[test]
     fn test_manifest_vars_arbitrary_make_variable_reference() {
         // Any ${{ VAR }} (not just WORKSPACE) in a variable value must be
         // converted to $(VAR), enabling cross-variable composition.
@@ -1525,6 +1580,7 @@ mod tests {
                     "cd repo && DOCKER_DEFAULT_PLATFORM=${{ DOCKER_DEFAULT_PLATFORM }} ./run.sh --new".to_string(),
                 ]),
                 depends_on_gits: None,
+                os: None,
             }]),
             gits: vec![],
             variables: Some(vars),
@@ -1593,6 +1649,67 @@ mod tests {
     }
 
     #[test]
+    fn test_default_goal_is_all_without_includes() {
+        let config = config::SdkConfig {
+            gits: vec![],
+            ..Default::default()
+        };
+
+        let makefile = generate_makefile_content(&config, false, None);
+
+        assert_eq!(
+            makefile.matches(".DEFAULT_GOAL := all\n").count(),
+            1,
+            "Expected exactly one '.DEFAULT_GOAL := all', got:\n{}",
+            makefile
+        );
+        let goal_pos = makefile.find(".DEFAULT_GOAL").unwrap();
+        let all_pos = makefile.find("\nall:").expect("all target missing");
+        assert!(goal_pos < all_pos);
+    }
+
+    #[test]
+    fn test_default_goal_before_includes() {
+        // Included fragments define targets before `all:`; without an
+        // explicit default goal the first fragment target would win.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let build_dir = tmp.path().join("build");
+        std::fs::create_dir_all(&build_dir).expect("create build dir");
+        std::fs::write(
+            build_dir.join("drivers.mk"),
+            "drivers-check:\n\t@true\ndrivers-build:\n\t@true\n",
+        )
+        .unwrap();
+
+        let git = config::GitConfig {
+            name: "drivers".to_string(),
+            url: "https://github.com/test/drivers.git".to_string(),
+            commit: "main".to_string(),
+            ..Default::default()
+        };
+        let config = config::SdkConfig {
+            gits: vec![git],
+            makefile_include: Some(config::MakefileInclude::Legacy(vec![
+                "include build/extra.mk".to_string(),
+            ])),
+            ..Default::default()
+        };
+
+        let makefile = generate_makefile_content(&config, true, Some(tmp.path()));
+
+        let goal_pos = makefile
+            .find(".DEFAULT_GOAL := all\n")
+            .expect("default goal missing");
+        let include_pos = makefile.find("-include").expect("include block missing");
+        let all_pos = makefile.find("\nall:").expect("all target missing");
+        assert!(
+            goal_pos < include_pos && include_pos < all_pos,
+            "Expected .DEFAULT_GOAL before -include lines and all:, got:\n{}",
+            makefile
+        );
+    }
+
+    #[test]
     fn test_generate_makefile_with_dividers() {
         let git_config = config::GitConfig {
             name: "test-repo".to_string(),
@@ -1612,6 +1729,7 @@ mod tests {
                 sentinel: Some(true),
                 commands: Some(vec!["echo install".to_string()]),
                 depends_on_gits: None,
+                os: None,
             }]),
             gits: vec![git_config],
             makefile_include: Some(config::MakefileInclude::Legacy(vec![
@@ -1677,6 +1795,7 @@ mod tests {
                 sentinel: Some(true),
                 commands: Some(vec!["echo install".to_string()]),
                 depends_on_gits: None,
+                os: None,
             }]),
             gits: vec![git_config],
             makefile_include: Some(config::MakefileInclude::Legacy(vec![
@@ -2866,6 +2985,28 @@ mod tests {
     }
 
     #[test]
+    fn test_generate_makefile_custom_phase_top_level_target() {
+        let config: config::SdkConfig = noyalib::from_str(
+            "phases:\n  - prune\nprune:\n  commands: |\n    cim foreach \"echo prune ...\"\n    echo done\n",
+        )
+        .expect("manifest should parse");
+
+        let makefile = generate_makefile_content(&config, false, None);
+
+        assert!(
+            makefile.contains("sdk-prune:"),
+            "Expected sdk-prune target, got:\n{}",
+            makefile
+        );
+        assert!(
+            makefile.contains("cim foreach \"echo prune ...\""),
+            "Expected prune commands in recipe, got:\n{}",
+            makefile
+        );
+        assert!(makefile.contains("echo done"));
+    }
+
+    #[test]
     fn test_help_target_default_body_lists_phases_and_installs() {
         let config = config::SdkConfig {
             gits: vec![],
@@ -2875,6 +3016,7 @@ mod tests {
                 sentinel: None,
                 commands: Some(vec!["echo installing ninja".to_string()]),
                 depends_on_gits: None,
+                os: None,
             }]),
             ..Default::default()
         };

@@ -130,24 +130,49 @@ Or copy to a directory in your PATH:
 cp target/release/cim ~/.local/bin/
 ```
 
-### Shell Completion (Bash)
+### Shell Completion
 
-Bash completion is available for all commands and flags.
+`cim utils completion <SHELL>` prints a completion script for bash, zsh or
+PowerShell. The script is generated from the CLI itself, so it always matches
+the installed version, including after `cim utils update`. Run
+`cim utils completion` to list the supported shells, or
+`cim utils completion <SHELL> --help` for the setup steps below.
+
+**bash** - add to `~/.bashrc`:
 
 ```bash
-# Recommended: auto-detects the best install method (system-wide or user-only)
-./completions/install.sh
-
-# Or pick one explicitly
-./completions/install.sh --user      # ~/.local/share/bash-completion/completions
-./completions/install.sh --system    # system-wide (may require sudo)
-
-# Or just source it for the current shell session
-source completions/cim.bash
+eval "$(cim utils completion bash)"
 ```
 
-macOS ships with an outdated bash (3.2) that doesn't support completion.
-Install a newer one first: `brew install bash bash-completion`.
+macOS ships bash 3.2; install a newer bash first: `brew install bash`.
+
+**zsh** - add to `~/.zshrc`, after `compinit` has run (oh-my-zsh and most
+frameworks run it for you):
+
+```zsh
+# Only needed if completion is not enabled yet
+autoload -U compinit && compinit
+
+source <(cim utils completion zsh)
+```
+
+**PowerShell** - add to `$PROFILE`:
+
+```powershell
+cim utils completion powershell | Out-String | Invoke-Expression
+```
+
+**Upgrading from `completions/install.sh`** - earlier versions of this
+repository included a hand-written bash script that is no longer maintained.
+Remove any copy it installed, so it does not override the generated script:
+
+```bash
+rm -f ~/.local/share/bash-completion/completions/cim
+sudo rm -f /usr/share/bash-completion/completions/cim /etc/bash_completion.d/cim
+```
+
+and delete the `source .../completions/cim` or `source .../cim.bash` line
+it added to `~/.bashrc`.
 
 ---
 
@@ -165,6 +190,33 @@ cim list-targets --source https://github.com/<path-to-a>/cim-manifests
 cim list-targets -t optee-qemu-v8  # show versions
 cim list-targets --source https://github.com/org/private-manifests --verbose  # diagnose auth issues
 ```
+
+### Manifest source formats
+
+`--source` (and `default_source` / `alternate_sources` in the config file)
+accepts any of the following:
+
+| Form | Example | How it is read |
+|------|---------|----------------|
+| HTTPS URL | `https://github.com/org/manifests.git` | cloned with git |
+| SCP-style SSH | `git@github.com:org/manifests.git`, `user@host:/srv/git/manifests.git`, `myalias:org/manifests` | cloned with git |
+| SSH URL | `ssh://git@host/org/manifests.git` | cloned with git |
+| `file://` URL | `file:///srv/git/manifests.git` | cloned with git |
+| Bare repository path | `/srv/git/manifests.git` | cloned with git |
+| Working-tree path | `~/devel/cim-manifests` | read in place; with `--version`, cloned with git into a temporary directory and checked out at that version (only committed content is used) |
+
+A source is SCP-style SSH, as in git, when it contains a `:` and no `/`
+comes before the first `:`. A string that names an existing local path
+is always read locally, and a single drive letter (`C:\`, `C:/`) is never
+taken as a host. A local path is treated as a bare repository when it
+contains `HEAD` and `objects/` but no `targets/` directory.
+
+For every git form, `--version` (`-v`) checks out the given branch or
+tag. The source and version are recorded in the workspace's `.workspace`
+file, and later commands that need the original target directory (for
+example `cim release` resolving relative `copy_files` sources) clone it
+again at that version. A working-tree path used without `--version` is
+recorded as its `targets/<name>` directory and read in place.
 
 ### Authentication for private repositories
 
@@ -247,6 +299,32 @@ cim init -t optee-qemu-v8
 
 Creates workspace at `$HOME/dsdk-optee-qemu-v8`. Use `-w` or `--workspace` to specify a different location.
 
+By default CIM expects `targets/<target>/sdk.yml`. Projects that use `targets/`
+for something else, or have their own layout, can keep manifests anywhere by
+adding a `.cim.yml` at the repository root. It replaces the `targets/` lookup:
+
+```yaml
+# directory globs, like Cargo workspace members: every matched subdirectory
+# holding an sdk.yml is a target named after the directory
+members: ["boards/*", "tools/*"]
+
+# explicit entries (optional, can be combined with members)
+targets:
+  docs: tools/documentation/sdk.yml
+```
+
+```bash
+cim list-targets -s https://github.com/org/project.git
+cim init -t stm32f4 -s https://github.com/org/project.git
+```
+
+`-M`/`--manifest-path` (relative to the repository root) overrides `.cim.yml`;
+`--target` then only names the workspace.
+Without either, CIM falls back to `targets/<target>/sdk.yml` (the same as
+`members: ["targets/*"]`). Duplicate target names are an error. Versions
+(`cim list-targets -t NAME`) are still branches/tags named `<name>-*`, and an
+`extends:` base is looked up the same way as any other target.
+
 ### Build and Test
 
 ```bash
@@ -278,7 +356,9 @@ configuring which phases run, and a caveat about host OS dependencies.
 
 ### Concepts
 
-**Workspace**: A directory with sdk.yml, os-dependencies.yml, python-dependencies.yml, cloned git repos, and a .workspace marker file. Workspaces are isolated.
+**Workspace**: A directory with `sdk.yml`, `os-dependencies.yml`,
+`python-dependencies.yml`, cloned git repos, a `.workspace` marker file, and an
+optional generated `.python-version` pin. Workspaces are isolated.
 
 **Mirror**: Local cache at `$HOME/tmp/mirror` by default, for offline operation. Stores downloaded toolchains, files and repo mirrors. It is a machine-local cache, not part of any manifest, and is resolved with the following precedence (highest first): the `--mirror` flag, `mirror` under `[workspace]` in `~/.config/cim/config.toml`, then the built-in default. Possible to opt out of mirroring entirely with `--no-mirror`.
 
@@ -410,6 +490,11 @@ fragment files (`<name>.mk`) are auto-discovered from the directory
 set by `build_folder` (default: `build/`) and added as `-include`
 directives automatically.
 
+The generated Makefile sets `.DEFAULT_GOAL := all` ahead of the
+`-include` lines, so a bare `make` always runs `all` (`sdk-build`, plus
+`sdk-test` when test work exists) rather than whichever target happens to
+come first in an included fragment.
+
 ```bash
 cim makefile [--no-dividers] [--include-group NAMES] [--exclude-group NAMES]
 ```
@@ -422,6 +507,8 @@ cim makefile [--no-dividers] [--include-group NAMES] [--exclude-group NAMES]
   actually present in the workspace. `install:` steps whose
   `depends_on_gits` names a git excluded this way are pruned from the
   Makefile — see `depends_on_gits` in the `install:` section below.
+  Likewise, `install:` steps whose `os` doesn't match the host are left
+  out.
 
 To suppress auto-discovered per-git `build/<name>.mk` fragments for
 specific repositories, add an `exclude` list to the `makefile_include`
@@ -462,8 +549,29 @@ phases:
 ```
 
 This generates `sdk-deploy`, `sdk-lint`, and `sdk-docs` targets in addition to the
-standard six. Custom phases are implemented via per-repository `.mk` fragments
-in your `build_folder` (default: `build/`). For example, add `build/myrepo.mk`
+standard six. A custom phase can be implemented in two ways, which can be
+combined.
+
+**Top-level target in `sdk.yml`.** Define a key named after the phase, in the
+same form as `build:`/`clean:`/etc. (a command list, a multi-line string, or
+an object with `commands` and `depends_on`):
+
+```yaml
+phases:
+  - prune
+
+prune:
+  commands: |
+    cim foreach "echo prune ..."
+```
+
+The commands become the recipe of `sdk-prune`. With `extends:`, a derived
+target inherits the base's custom phase targets and replaces one by defining
+a key of the same name. Keys that are not a valid target are ignored, so make
+sure the phase is listed under `phases:` and the key is spelled the same.
+
+**Per-repository `.mk` fragments.** Add them to your `build_folder` (default:
+`build/`). For example, add `build/myrepo.mk`
 with targets like:
 
 ```makefile
@@ -565,9 +673,30 @@ This installs from two sources:
   into `<workspace>/.venv` (selected with `--profile`). Group filtering does
   not apply here — these are workspace-wide, not per-repo.
 
-If [`uv`](https://docs.astral.sh/uv/) is on `PATH` it is used as a faster
-backend; otherwise cim falls back to `python3 -m venv` and `pip`. The resulting
-environments are standard venvs either way.
+Use `python.version` in `sdk.yml` to select the interpreter for workspace and
+per-repository venvs:
+
+```yaml
+python:
+  version: "3.13"
+```
+
+The value must be `major.minor` or `major.minor.patch`. CIM writes the
+effective pin to `.python-version`. If
+[`uv`](https://docs.astral.sh/uv/) is available, it may provision the
+requested interpreter; without `uv`, a matching installed interpreter is
+required. CIM never silently falls back to another host Python.
+
+An existing venv is reused only when it satisfies the pin. A version mismatch
+fails and requires `--force` to replace the venv. Without `python.version`,
+the existing host-Python behavior is unchanged. A pinned `direnv:` setup also
+does not create a venv from an unqualified `python3`.
+
+`python.version` is a concrete interpreter selection. Compatibility ranges
+such as `requires-python` and dependency locks remain owned by the project's
+Python tooling. Existing profiles and requirements files remain valid, while
+tools such as `uv`, Poetry, or Pipenv can be invoked from an `install:` or
+build command using the same venv.
 
 When using the `uv` backend, cim always passes `--refresh` to `uv pip
 install`, telling uv to ignore its cached package metadata and re-verify
@@ -580,21 +709,17 @@ installed in a venv it was never actually installed into. `--refresh` avoids
 that at the cost of a bit of extra network/index-lookup time on every
 `cim install pip`.
 
-With `--symlink`, the workspace venv actually lives in the shared mirror
-(`<mirror>/.venv`) and is symlinked into every workspace that uses it. If that
-shared venv breaks (e.g. its interpreter path became stale after a system
-Python upgrade), don't `--force` it from one workspace — that only reinstalls
-that workspace's own packages and silently drops whatever any other
-workspace sharing the mirror needed. Use `--repair` instead:
+With `--symlink`, the workspace venv lives in the mirror. Unpinned targets
+use `<mirror>/.venv`; pinned targets use a version-specific path below
+`<mirror>/.venvs/`. If a shared venv breaks, avoid `--force`, which rebuilds
+only the current workspace's packages, and use `--repair` instead:
 
 ```bash
 cim install pip --repair
 ```
 
-`--repair` only ever targets the shared mirror venv (`<mirror>/.venv`), not
-per-git venvs, and always operates against whichever mirror the current
-workspace resolves to. It proceeds in up to three steps, stopping as soon as
-one succeeds:
+`--repair` targets only the shared venv selected by the current manifest, not
+per-git venvs. It proceeds in up to three steps:
 
 1. **Health check.** The venv is considered healthy if its directory and
    interpreter file (`bin/python3`, or `Scripts\python.exe` on Windows) exist
@@ -610,17 +735,12 @@ one succeeds:
    assumes the most common cause: the venv's interpreter is a symlink into
    whatever Python installation created it, and that installation was later
    upgraded, moved, or removed, leaving a dangling symlink even though
-   `pyvenv.cfg` and `site-packages` are otherwise intact. cim re-resolves the
-   current system Python, repoints the venv's interpreter symlink at it,
-   rewrites the `home = ` line in `pyvenv.cfg` to match, and re-runs
-   `python -m ensurepip --upgrade` to restore `pip` itself. No third-party
-   package already installed in the venv is touched. If the venv passes the
-   health check afterward, `--repair` reports success and stops here.
-3. **Full rebuild (last resort).** If in-place repair doesn't fix it, cim
-   deletes the shared venv and recreates it from scratch, reinstalling only
-   the invoking workspace's own `python-dependencies.yml` profile(s). Any
-   other workspace sharing the same mirror keeps working off the old
-   (now-gone) venv path until it also runs its own `cim install pip`.
+   `pyvenv.cfg` and `site-packages` are otherwise intact. CIM repoints the
+   interpreter at the requested Python, updates `pyvenv.cfg`, and restores
+   `pip` without changing installed third-party packages.
+3. **Full rebuild (last resort).** CIM recreates the shared venv and reinstalls
+   only the current workspace's profiles. Other workspaces sharing that venv
+   must run `cim install pip` again to restore their packages.
 
 `--repair` can't be combined with
 `--force`/`--profile`/`--symlink`/`--list-profiles`/`--include-group`/
@@ -705,6 +825,13 @@ cim utils sync-copy-files [--dry-run] [--verbose] [--force]
 
 ```bash
 cim utils update
+```
+
+**completion** - Print a shell completion script (see
+[Shell Completion](#shell-completion))
+
+```bash
+cim utils completion [bash|zsh|powershell]
 ```
 
 ### Configuration File
@@ -828,7 +955,16 @@ packages and the python-dependencies.yml defines the Python packages needed
 Note that this example, isn't a complete manifest, but rather a demonstration of the different sections and features. See the [Quick Start](#quick-start) section for a public facing manifest repository with various targets.
 
 #### sdk.yml
+
 ```yaml
+################################################################################
+# Optional interpreter pin for workspace and per-git venvs.
+# Accepts major.minor or major.minor.patch.
+################################################################################
+python:
+  version: "3.13"
+
+
 ################################################################################
 # Manifest variables — optional key-value pairs that can be reused across
 # the manifest with ${{ VAR }} syntax.
@@ -847,12 +983,17 @@ Note that this example, isn't a complete manifest, but rather a demonstration of
 # to $(VAR), so Make expands the variable at recipe time rather than at
 # manifest load time.
 #
-# Unresolved ${{ VAR }} references are left unchanged and a warning is
-# printed, making mistakes visible rather than silently ignored.
+# Values may also contain Make references such as $(CUSTOMER) or Make
+# function calls; they are passed through verbatim and expanded by Make.
+#
+# cim prints a warning when a value still contains a reference it cannot
+# hand over to Make: an unset host env var ($VAR / ${VAR}), an
+# unterminated or empty ${{ }}, an unbalanced $( or a stray $.
 ################################################################################
 variables:
   SDK_BASE_URL: https://artifacts.example.com/sdk  # literal base URL
   SDK_ARCH: $HOST_ARCH                             # resolved from host env var
+  RELEASE_DIR: ${{ WORKSPACE }}/release/$(CUSTOMER) # Make ref, expanded by make
 
 
 ################################################################################
@@ -1012,6 +1153,10 @@ flash:
 # basic_auth: "user:password" string, curl -u style, for URL downloads that
 #          need HTTP Basic auth. Same $VAR expansion and fail-fast behavior
 #          as headers.
+# os: optional host OS filter (darwin, linux or windows), same values as
+#          toolchains:. The entry is only processed on a matching host; omit
+#          it to process the entry on every host. Note that "cim utils
+#          hash-copy-files" still hashes every entry regardless of os.
 ################################################################################
 copy_files:
   - source: extra.mk
@@ -1033,6 +1178,12 @@ copy_files:
     dest: downloads/generic-foobar.zip
     basic_auth: "token:$MY_API_TOKEN"
     cache: true
+
+  # Only downloaded on macOS hosts
+  - source: https://my-remote-server.com/macos/foobar.zip
+    dest: downloads/macos-foobar.zip
+    cache: true
+    os: darwin
 
 
 ################################################################################
@@ -1059,6 +1210,10 @@ copy_files:
 #           a standalone tool); such steps always run and are unaffected by
 #           group/overlay git filtering -- the only way to remove them is an
 #           overlay's `install: remove:`.
+# os: optional host OS filter (darwin, linux or windows), same values as
+#           toolchains:. On any other host the step is left out of the
+#           generated Makefile (and "cim install tools --list"), and so is
+#           any step that depends_on it. Omit it to install on every host.
 ################################################################################
 install:
   - name: protoc
@@ -1067,6 +1222,7 @@ install:
       @cd opt/protoc && unzip -q -o ../../downloads/protoc-21.7-linux-x86_64.zip
       @ln -sf ../opt/protoc/bin/protoc bin/protoc
     sentinel: true
+    os: linux
 
   - name: zephyr-python-deps
     depends_on_gits:
@@ -1242,7 +1398,12 @@ macos:
 ```
 
 #### python-dependencies.yml
-Here we define workspace-wide Python dependencies — typically cim tooling such as documentation (sphinx) and linting. Everything defined in here ends up in the shared `<workspace>/.venv` folder after running `cim install pip`. As can be seen in the example below, we can define different profiles for different purposes. If you don't specify a profile when running the install command, the `default` profile will be used. You can also specify multiple profiles at the same time using the `-p` or `--profile` option.
+
+Define workspace-wide Python packages, typically documentation and lint
+tooling, in profiles. These dependencies are installed into
+`<workspace>/.venv`; the interpreter is selected separately with
+`python.version` in `sdk.yml`. If no profile is specified, CIM uses `default`;
+multiple profiles can be selected with `--profile`.
 
 A profile may list inline `packages:` (optionally version-pinned, e.g. `sphinx==7.2.6`) and/or `requirements:` paths to existing `requirements.txt` files, so you don't have to copy pins by hand:
 
@@ -1311,10 +1472,9 @@ A derived target's `sdk.yml` carries two distinct kinds of content:
 - **New entries** unique to this target: added directly to the normal
   `gits:`/`toolchains:`/`install:`/`copy_files:`/`variables:` lists/maps,
   exactly as in a target with no `extends:` at all. Scalar sections
-  (`build`/`test`/`clean`/`flash`/`envsetup`/`build_folder`/`direnv`/
-  `phases`) are plain whole-value overrides of the base's value.
-  `makefile_include:` is the one exception — it's merged additively (see
-  below), not overridden.
+  (`build`/`test`/`clean`/`flash`/`help`/`build_folder`/`direnv`/`python`/
+  `phases`) are whole-value overrides of the base. `makefile_include:` and
+  `envsetup:`'s `depends_on` are merged additively (see below).
 - **`overlay:`** (a key on the same `sdk.yml`): `remove:`/`modify:`
   operations against content *inherited* from the base. There is no
   `add:` here — anything new goes directly in the sections above instead.
@@ -1351,6 +1511,12 @@ overlay:
       - SOME_INHERITED_VAR
 ```
 
+`extends.source` accepts the same forms as `--source` (see [Manifest
+source formats](#manifest-source-formats)). A relative path there is
+resolved from the directory `cim` is run in, not from the manifest that
+declares it, so `source: ../base-manifests.git` only works when run from
+the right place. Use an absolute path or a `file://` URL instead.
+
 Merge order per list section is always fixed: **remove** (against the
 base only) → **combine** (base-after-removal plus this target's own new
 `sdk.yml` entries — a name/dest collision here is a hard error) →
@@ -1367,6 +1533,20 @@ extended by multiple teams' own targets — since each derived target can
 contribute its own `-include` directives and auto-discovery exclusions
 without having to know about or copy forward whatever the base (or any
 other derived target) already set.
+
+`envsetup:` is merged the same way for its `depends_on`: the base's
+entries come first, followed by the derived target's own, with exact
+duplicates skipped. A derived target lists only its own setup steps, and
+still gets any step the base adds later. Its `commands` replace the
+base's commands, but only if it has commands of its own; an `envsetup:`
+with only `depends_on` keeps the base's commands.
+
+When an overlay removes an install step with `install: remove:`, cim
+also drops the base's references to it (`install-<name>` in the phase
+targets' `depends_on` and in the gits' `build_depends_on`), so the
+Makefile has no prerequisite without a rule. This is not done when the
+derived target defines a new install step with the same name. A
+reference in the derived target's own `sdk.yml` is not changed.
 
 `os-dependencies.yml`/`python-dependencies.yml` are also per-level:
 each level of the `extends:` chain can have its own copy (not merged,

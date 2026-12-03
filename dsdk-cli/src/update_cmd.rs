@@ -14,13 +14,14 @@ use crate::init_cmd::{
     compile_match_regex, create_filtered_sdk_config, get_latest_commit_for_branch,
     get_latest_commit_for_branch_with_remote, is_branch_reference, list_target_versions,
     list_targets_from_source, parse_group_list, setup_direnv, source_label,
+    workspace_direnv_file_is_refreshable,
 };
 use crate::version::{print_update_notice, spawn_version_check};
 use clap::CommandFactory;
 use dsdk_cli::config::SdkConfigCore;
 use dsdk_cli::workspace::{
-    get_all_sources, load_config_with_extends, require_workspace_config, resolve_mirror,
-    WorkspaceMarker, WORKSPACE_MARKER_FILE,
+    expand_env_vars, expand_manifest_vars_in_config, get_all_sources, load_config_with_extends,
+    require_workspace_config, resolve_mirror, WorkspaceMarker, WORKSPACE_MARKER_FILE,
 };
 use dsdk_cli::{config, docker_manager, git_operations, messages};
 use regex::Regex;
@@ -479,7 +480,7 @@ pub(crate) struct UpdateOptions<'a> {
     pub(crate) _cert_validation: Option<&'a str>,
 }
 
-pub(crate) fn handle_update_command(opts: UpdateOptions) {
+pub(crate) fn handle_update_command(opts: UpdateOptions) -> bool {
     // Start background version check so it runs concurrently with the update
     let version_check = spawn_version_check();
 
@@ -487,12 +488,19 @@ pub(crate) fn handle_update_command(opts: UpdateOptions) {
     messages::set_verbose(opts.verbose);
 
     let Ok((workspace_path, config_path)) = resolve_update_workspace() else {
-        return;
+        return false;
     };
 
     let Ok((sdk_config, user_config)) = load_update_sdk_config(&config_path, opts.verbose) else {
-        return;
+        return false;
     };
+
+    if let Err(e) =
+        dsdk_cli::workspace::sync_python_version_file(&workspace_path, sdk_config.python_version())
+    {
+        messages::error(&e.to_string());
+        return false;
+    }
 
     // Resolve the mirror directory: --mirror flag > user config > built-in default.
     let mirror_path = resolve_mirror(opts.mirror_override.as_deref());
@@ -504,7 +512,7 @@ pub(crate) fn handle_update_command(opts: UpdateOptions) {
         effective_match_pattern.as_deref(),
         opts.match_pattern.is_some(),
     ) else {
-        return;
+        return false;
     };
 
     let (include_groups, exclude_groups) = determine_group_filters(
@@ -532,6 +540,7 @@ pub(crate) fn handle_update_command(opts: UpdateOptions) {
 
     // Print any available update notice after the main work is done
     print_update_notice(version_check);
+    true
 }
 
 /// Resolve the current workspace + config paths, printing the workspace status line.
@@ -543,7 +552,9 @@ fn resolve_update_workspace() -> Result<(PathBuf, PathBuf), ()> {
     Ok((workspace_path, config_path))
 }
 
-/// Load the sdk.yml config and apply any user config overrides on top of it.
+/// Load the sdk.yml config, apply any user config overrides on top of it, and
+/// expand env-var and `${{ VAR }}` manifest-variable references in git URLs
+/// and other path/URL fields.
 fn load_update_sdk_config(
     config_path: &Path,
     verbose: bool,
@@ -569,6 +580,20 @@ fn load_update_sdk_config(
             None
         }
     };
+
+    // Expand environment variables in git repository URLs
+    for git in &mut sdk_config.gits {
+        let expanded = expand_env_vars(&git.url);
+        if expanded != git.url {
+            if verbose {
+                messages::verbose(&format!("Expanded git URL: {} -> {}", git.url, expanded));
+            }
+            git.url = expanded;
+        }
+    }
+
+    // Expand manifest ${{ VAR }} variables in path/URL fields
+    expand_manifest_vars_in_config(&mut sdk_config);
 
     Ok((sdk_config, user_config))
 }
@@ -741,12 +766,31 @@ fn clear_stored_update_filters(workspace_path: &Path) {
     }
 }
 
-/// Idempotently set up direnv if configured and `.envrc` is not yet present.
+/// Idempotently create or refresh a CIM-managed `.envrc`, while preserving a
+/// user-owned file.
 fn finalize_direnv_for_update(sdk_config: &config::SdkConfig, workspace_path: &Path) {
     let Some(direnv_cfg) = sdk_config.direnv() else {
         return;
     };
-    if !direnv_cfg.used || workspace_path.join(".envrc").exists() {
+    if !direnv_cfg.used {
+        return;
+    }
+    let envrc_exists = workspace_path.join(".envrc").exists();
+    let cim_managed = if envrc_exists {
+        match workspace_direnv_file_is_refreshable(
+            workspace_path,
+            direnv_cfg.venv_path_or_default(),
+        ) {
+            Ok(refreshable) => refreshable,
+            Err(e) => {
+                messages::info(&format!("Note: could not inspect direnv ownership: {}", e));
+                return;
+            }
+        }
+    } else {
+        true
+    };
+    if envrc_exists && !cim_managed {
         return;
     }
     // `WorkspaceMarker` doesn't persist whether `cim init`/`cim install pip`
@@ -758,7 +802,12 @@ fn finalize_direnv_for_update(sdk_config: &config::SdkConfig, workspace_path: &P
     let symlink_mode = fs::symlink_metadata(&venv_path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
-    if let Err(e) = setup_direnv(workspace_path, direnv_cfg, symlink_mode) {
+    if let Err(e) = setup_direnv(
+        workspace_path,
+        direnv_cfg,
+        symlink_mode,
+        sdk_config.python_version(),
+    ) {
         messages::info(&format!("Note: direnv setup encountered an issue: {}", e));
     }
 }
@@ -806,8 +855,13 @@ pub(crate) fn update_mirror_repos<T: config::SdkConfigCore>(sdk_config: &T, mirr
     pool.join();
 }
 
-/// Fetch an existing mirror repo up to date; if the pinned commit is a branch
-/// name, also advance the local branch ref to the latest remote commit.
+/// Fetch an existing mirror repo up to date.
+///
+/// Mirrors are `git clone --mirror`, so the fetch refspec is
+/// `+refs/*:refs/*` and the fetch alone moves `refs/heads/<branch>` to the
+/// source's branch tip. Nothing must be re-resolved afterwards: a mirror of
+/// a non-bare working checkout also holds that checkout's own
+/// `refs/remotes/origin/*` tracking refs, which can be behind its branches.
 fn update_existing_mirror_repo(
     repo_mirror_path: &Path,
     git_cfg: &config::GitConfig,
@@ -818,34 +872,7 @@ fn update_existing_mirror_repo(
     let _ = git_operations::remote_set_url(repo_mirror_path, "origin", &git_cfg.url);
 
     match git_operations::fetch_all_with_tags(repo_mirror_path) {
-        Ok(result) if result.is_success() => {}
-        _ => return MirrorOperationResult::Failed,
-    }
-
-    if !is_branch_reference(repo_mirror_path, &git_cfg.commit) {
-        // Non-branch commit, fetch completed successfully
-        return MirrorOperationResult::Updated;
-    }
-
-    // Branch reference: get the latest commit hash for the remote branch and
-    // update the local branch to point to it.
-    let Some(latest_commit) = git_operations::get_latest_commit_for_remote_branch(
-        repo_mirror_path,
-        "origin",
-        &git_cfg.commit,
-    ) else {
-        // Failed to get latest commit
-        return MirrorOperationResult::Failed;
-    };
-
-    let update_result = git_operations::update_ref(
-        repo_mirror_path,
-        &format!("refs/heads/{}", git_cfg.commit),
-        &latest_commit,
-    );
-
-    match update_result {
-        Ok(up_result) if up_result.is_success() => MirrorOperationResult::Updated,
+        Ok(result) if result.is_success() => MirrorOperationResult::Updated,
         _ => MirrorOperationResult::Failed,
     }
 }
@@ -1040,6 +1067,7 @@ fn fetch_existing_workspace_repo(
     target: &str,
 ) -> bool {
     let Some(mirror_path) = mirror_path else {
+        let _ = git_operations::remote_set_url(repo_path, "origin", &git_cfg.url);
         return git_operations::fetch_ref(repo_path, "origin", fetch_refspec, Some(1))
             .is_ok_and(|r| r.is_success());
     };
