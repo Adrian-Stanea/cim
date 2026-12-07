@@ -11,14 +11,20 @@
 
 use crate::cli::InstallCommand;
 use crate::init_cmd::{filter_git_configs_by_group, parse_group_list};
+use crate::python_env::{
+    sha256_hex, DependencyPlan, EffectivePythonBackend, NormalizedRequirement,
+    PythonEnvironmentPlan, PythonEnvironmentRequest, PythonEnvironmentScope,
+    PythonEnvironmentState, ResolvedPythonRuntime,
+};
 use dsdk_cli::config::SdkConfigCore;
 use dsdk_cli::workspace::{
-    get_current_workspace, load_config_with_user_overrides, require_workspace_config,
-    resolve_mirror, WorkspaceMarker, OS_DEPS_FILE, PYTHON_DEPS_FILE, WORKSPACE_MARKER_FILE,
+    load_config_with_user_overrides, require_workspace_config, resolve_mirror, WorkspaceMarker,
+    OS_DEPS_FILE, PYTHON_DEPS_FILE, WORKSPACE_MARKER_FILE,
 };
 use dsdk_cli::{config, host, messages, toolchain_manager};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Install system dependencies based on the type specified
 pub(crate) fn handle_install_command(install_command: &InstallCommand) {
@@ -42,13 +48,6 @@ pub(crate) fn handle_install_command(install_command: &InstallCommand) {
             std::process::exit(1);
         }
     };
-
-    if let Err(e) =
-        dsdk_cli::workspace::sync_python_version_file(&workspace_path, sdk_config.python_version())
-    {
-        messages::error(&e.to_string());
-        std::process::exit(1);
-    }
 
     match install_command {
         InstallCommand::OsDeps { yes, no_sudo } => {
@@ -129,16 +128,23 @@ struct PipInstallArgs<'a> {
 }
 
 fn handle_install_pip(workspace_path: &Path, sdk_config: &config::SdkConfig, args: PipInstallArgs) {
-    if args.repair {
-        run_pip_repair(workspace_path, sdk_config, args.cert_validation);
-        return;
-    }
-
     let python_deps_files =
         dsdk_cli::workspace::discover_dependency_files(workspace_path, PYTHON_DEPS_FILE);
 
     if args.list_profiles {
         show_pip_profiles(&python_deps_files);
+        return;
+    }
+
+    if let Err(e) =
+        dsdk_cli::workspace::sync_python_version_file(workspace_path, sdk_config.python_version())
+    {
+        messages::error(&e.to_string());
+        std::process::exit(1);
+    }
+
+    if args.repair {
+        run_pip_repair(workspace_path, sdk_config, args.cert_validation);
         return;
     }
 
@@ -164,6 +170,7 @@ fn handle_install_pip(workspace_path: &Path, sdk_config: &config::SdkConfig, arg
         args.force,
         args.cert_validation,
         sdk_config.python_version(),
+        sdk_config.python_backend().unwrap_or_default(),
     );
 
     // Shared workspace venv from every python-dependencies.yml-family
@@ -188,6 +195,7 @@ fn run_pip_repair(
         &mirror_path,
         sdk_config.direnv(),
         sdk_config.python_version(),
+        sdk_config.python_backend().unwrap_or_default(),
         cert_validation,
     ) {
         messages::error(&format!(
@@ -274,6 +282,7 @@ fn install_python_deps_for_gits(
     force: bool,
     cert_validation: Option<&str>,
     python_version: Option<&str>,
+    python_backend: config::PythonBackend,
 ) -> usize {
     let git_python_deps_count = filtered_gits
         .iter()
@@ -281,12 +290,13 @@ fn install_python_deps_for_gits(
         .count();
     for git in filtered_gits {
         if let Some(reqs) = &git.python_deps {
-            if let Err(e) = install_git_python_deps(
+            if let Err(e) = install_git_python_deps_with_backend(
                 workspace_path,
                 &git.name,
                 reqs,
                 force,
                 python_version,
+                python_backend,
                 cert_validation,
             ) {
                 messages::error(&format!(
@@ -316,10 +326,21 @@ fn finish_pip_workspace_install(
             mirror_path: &resolve_mirror(None),
             direnv_cfg: sdk_config.direnv(),
             python_version: sdk_config.python_version(),
+            python_backend: sdk_config.python_backend().unwrap_or_default(),
             cert_validation: args.cert_validation,
         },
     ) {
         Ok(true) => {
+            if let Err(error) = dsdk_cli::workspace::update_workspace_marker_python_profile_override(
+                workspace_path,
+                args.profile,
+            ) {
+                messages::error(&format!(
+                    "Python dependencies were installed, but the workspace profile state could not be updated: {}",
+                    error
+                ));
+                std::process::exit(1);
+            }
             messages::success(&format!(
                 "Python dependencies installed: {} git venv(s), workspace venv OK",
                 git_python_deps_count
@@ -511,361 +532,6 @@ fn run_install_make_target(workspace_path: &Path, target_name: &str) {
     }
 }
 
-/// Manager for Python virtual environment operations with symlink support
-pub(crate) struct VenvManager {
-    workspace_path: PathBuf,
-    mirror_path: PathBuf,
-    /// Workspace-side venv directory name. Defaults to ".venv" but can be
-    /// overridden via `with_venv_dir_name()` to honor a manifest's
-    /// `direnv.venv_path` (see `config::DirenvConfig`).
-    venv_dir_name: String,
-    /// Optional exact Python pin used for creation and venv reuse validation.
-    python_version: Option<String>,
-}
-
-impl VenvManager {
-    /// Create a new VenvManager instance
-    pub fn new(workspace_path: PathBuf, mirror_path: PathBuf) -> Self {
-        VenvManager {
-            workspace_path,
-            mirror_path,
-            venv_dir_name: ".venv".to_string(),
-            python_version: None,
-        }
-    }
-
-    /// Override the workspace-side venv directory name.
-    pub fn with_venv_dir_name(mut self, venv_dir_name: impl Into<String>) -> Self {
-        self.venv_dir_name = venv_dir_name.into();
-        self
-    }
-
-    /// Select the Python interpreter request for this environment.
-    pub fn with_python_version(mut self, python_version: Option<&str>) -> Self {
-        self.python_version = python_version.map(str::to_string);
-        self
-    }
-
-    fn workspace_venv_dir(&self) -> PathBuf {
-        self.workspace_path.join(&self.venv_dir_name)
-    }
-
-    fn mirror_venv_dir(&self) -> PathBuf {
-        mirror_venv_dir_for_request(&self.mirror_path, self.python_version.as_deref())
-    }
-
-    /// Create virtual environment with symlink support
-    pub fn create_venv(
-        &self,
-        force: bool,
-        symlink: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        // What's actually on disk decides where the venv lives, not whatever
-        // --symlink happens to be on this particular invocation: a workspace
-        // set up with `--symlink` should keep working with plain
-        // `cim install pip` afterward instead of erroring out. Only --force
-        // lets the caller override that and pick a side explicitly (see
-        // create_venv_direct/create_venv_with_symlink below).
-        if !force {
-            if let Ok(metadata) = std::fs::symlink_metadata(self.workspace_venv_dir()) {
-                if metadata.file_type().is_symlink() {
-                    return self.create_venv_with_symlink(false);
-                }
-            }
-        }
-
-        if symlink {
-            self.create_venv_with_symlink(force)
-        } else {
-            self.create_venv_direct(force)
-        }
-    }
-
-    /// Create virtual environment directly in workspace
-    fn create_venv_direct(&self, force: bool) -> Result<(), Box<dyn std::error::Error>> {
-        let venv_path = self.workspace_venv_dir();
-
-        // Check whether an existing venv dir is actually a symlink (e.g. left over from an
-        // earlier `--symlink` install pointing into the shared mirror). `Path::exists()`
-        // follows symlinks, so it alone can't tell a real local venv apart from a stale
-        // symlink into someone else's cache — check the link itself first.
-        if let Ok(metadata) = std::fs::symlink_metadata(&venv_path) {
-            if metadata.file_type().is_symlink() {
-                if force {
-                    messages::verbose(&format!(
-                        "Virtual environment symlink exists at {}, removing due to --force",
-                        venv_path.display()
-                    ));
-                    if let Err(e) = std::fs::remove_file(&venv_path) {
-                        return Err(format!("Failed to remove existing symlink: {}", e).into());
-                    }
-                } else {
-                    let target = std::fs::read_link(&venv_path)
-                        .map(|t| t.display().to_string())
-                        .unwrap_or_else(|_| "<unknown>".to_string());
-                    return Err(format!(
-                        "{} is a symlink to {} (likely from an earlier `--symlink` install), not a real virtual environment. \
-                         Use --force to replace it with a local venv, or --symlink to keep using the shared one.",
-                        venv_path.display(),
-                        target
-                    )
-                    .into());
-                }
-
-                return run_python_venv_creation(
-                    &venv_path,
-                    self.python_version.as_deref(),
-                    Some(&self.workspace_path),
-                );
-            }
-        }
-
-        // Check if venv already exists. A directory that exists but lacks a
-        // working interpreter (e.g. an interrupted creation, or a dangling
-        // symlinked interpreter after a system Python upgrade/removal) is
-        // treated the same as --force: it's useless as-is, so replace it
-        // instead of silently reporting success and leaving it broken.
-        if venv_path.exists() {
-            let functional = if force {
-                false
-            } else {
-                venv_exists(&venv_path)
-                    && existing_venv_matches_request(&venv_path, self.python_version.as_deref())?
-            };
-            if force || !functional {
-                if force {
-                    messages::verbose("Virtual environment exists, removing due to --force");
-                } else {
-                    messages::info(&format!(
-                        "Virtual environment at {} exists but its interpreter is missing/broken, recreating",
-                        venv_path.display()
-                    ));
-                }
-                if let Err(e) = std::fs::remove_dir_all(&venv_path) {
-                    return Err(
-                        format!("Failed to remove existing virtual environment: {}", e).into(),
-                    );
-                }
-            } else {
-                messages::verbose(&format!(
-                    "Virtual environment already exists at {}, skipping (use --force to reinstall)",
-                    venv_path.display()
-                ));
-                return Ok(());
-            }
-        }
-
-        run_python_venv_creation(
-            &venv_path,
-            self.python_version.as_deref(),
-            Some(&self.workspace_path),
-        )
-    }
-
-    /// Create virtual environment in mirror and symlink to workspace
-    fn create_venv_with_symlink(&self, force: bool) -> Result<(), Box<dyn std::error::Error>> {
-        let workspace_venv_path = self.workspace_venv_dir();
-        let mirror_venv_path = self.mirror_venv_dir();
-
-        // Check if workspace symlink already exists. A symlink whose resolved
-        // target is missing/broken (e.g. the mirror venv was wiped out from under
-        // it) is treated the same as --force: reusing it would only propagate the
-        // breakage, so recreate instead of silently reporting success.
-        if let Ok(metadata) = std::fs::symlink_metadata(&workspace_venv_path) {
-            if metadata.file_type().is_symlink() {
-                let targets_expected = self.python_version.is_none()
-                    || symlink_targets(&workspace_venv_path, &mirror_venv_path)?;
-                let functional = if force {
-                    false
-                } else if !targets_expected {
-                    return Err(format!(
-                        "{} points at a different shared environment than this manifest requires ({}). Use --force to switch it explicitly.",
-                        workspace_venv_path.display(),
-                        mirror_venv_path.display()
-                    )
-                    .into());
-                } else {
-                    venv_exists(&workspace_venv_path)
-                        && existing_venv_matches_request(
-                            &workspace_venv_path,
-                            self.python_version.as_deref(),
-                        )?
-                };
-                if force || !functional {
-                    if force {
-                        messages::verbose(&format!(
-                            "Symlink {} exists, removing due to --force",
-                            workspace_venv_path.display()
-                        ));
-                    } else {
-                        messages::status(&format!(
-                            "Symlink {} points at a missing/broken virtual environment, recreating",
-                            workspace_venv_path.display()
-                        ));
-                    }
-                    if let Err(e) = std::fs::remove_file(&workspace_venv_path) {
-                        return Err(format!("Failed to remove existing symlink: {}", e).into());
-                    }
-                } else {
-                    messages::verbose(&format!(
-                        "Virtual environment symlink already exists at {}, skipping (use --force to reinstall)",
-                        workspace_venv_path.display()
-                    ));
-                    return Ok(());
-                }
-            } else if force {
-                messages::verbose(&format!(
-                    "Destination {} exists and is not a symlink, removing due to --force",
-                    workspace_venv_path.display()
-                ));
-                if workspace_venv_path.is_dir() {
-                    if let Err(e) = std::fs::remove_dir_all(&workspace_venv_path) {
-                        return Err(format!("Failed to remove existing directory: {}", e).into());
-                    }
-                } else if let Err(e) = std::fs::remove_file(&workspace_venv_path) {
-                    return Err(format!("Failed to remove existing file: {}", e).into());
-                }
-            } else {
-                return Err(format!(
-                    "Destination path {} exists but is not a symlink. Use --force to remove it or install without --symlink",
-                    workspace_venv_path.display()
-                ).into());
-            }
-        }
-
-        // Guard the section that (re)creates the mirror venv directory
-        // itself with the shared lock: this is the only operation that can
-        // corrupt the venv for every other workspace pointed at the same
-        // mirror. Routine reuse of an already-functional venv (the common
-        // case) never takes the lock.
-        {
-            // The lock file is a sibling of the selected mirror venv, so its
-            // parent must exist before acquiring the lock. This also creates
-            // the `.venvs` directory for the first pinned environment.
-            if let Some(parent) = mirror_venv_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let _lock = crate::venv_lock::MirrorLock::acquire(&mirror_venv_path)?;
-
-            // Check if mirror venv already exists and is functional; a broken mirror
-            // venv (missing/dangling interpreter) is recreated regardless of --force.
-            if mirror_venv_path.exists() {
-                let functional = if force {
-                    false
-                } else {
-                    venv_exists(&mirror_venv_path)
-                        && existing_venv_matches_request(
-                            &mirror_venv_path,
-                            self.python_version.as_deref(),
-                        )?
-                };
-                if force || !functional {
-                    if force {
-                        messages::verbose(&format!(
-                            "Mirror virtual environment {} exists, removing due to --force",
-                            mirror_venv_path.display()
-                        ));
-                    } else {
-                        messages::info(&format!(
-                            "Mirror virtual environment at {} is missing its interpreter (broken/incomplete), recreating. \
-                             If this keeps happening, try `cim install pip --repair` instead of --force.",
-                            mirror_venv_path.display()
-                        ));
-                    }
-                    if let Err(e) = std::fs::remove_dir_all(&mirror_venv_path) {
-                        return Err(format!(
-                            "Failed to remove existing mirror virtual environment: {}",
-                            e
-                        )
-                        .into());
-                    }
-                } else {
-                    messages::verbose(&format!(
-                        "Using existing mirror virtual environment at {}",
-                        mirror_venv_path.display()
-                    ));
-                }
-            }
-
-            // Create mirror venv if it doesn't exist (the mirror directory
-            // itself was already ensured to exist above, for the lock file).
-            if !mirror_venv_path.exists() {
-                run_python_venv_creation(
-                    &mirror_venv_path,
-                    self.python_version.as_deref(),
-                    Some(&self.workspace_path),
-                )?;
-            }
-        }
-
-        // Create symlink from workspace to mirror
-        self.create_symlink(&workspace_venv_path, &mirror_venv_path)?;
-
-        messages::verbose("Virtual environment symlink created successfully");
-        Ok(())
-    }
-
-    /// Create symlink from workspace to mirror (cross-platform)
-    #[cfg(unix)]
-    fn create_symlink(
-        &self,
-        workspace_path: &Path,
-        mirror_path: &Path,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::symlink;
-
-        // Ensure workspace parent directory exists
-        if let Some(parent) = workspace_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        if let Err(e) = symlink(mirror_path, workspace_path) {
-            return Err(format!("Failed to create symlink: {}", e).into());
-        }
-
-        messages::verbose(&format!(
-            "Created symlink: {} -> {}",
-            workspace_path.display(),
-            mirror_path.display()
-        ));
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    fn create_symlink(
-        &self,
-        workspace_path: &Path,
-        mirror_path: &Path,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::windows::fs::symlink_dir;
-
-        // Ensure workspace parent directory exists
-        if let Some(parent) = workspace_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        if let Err(e) = symlink_dir(mirror_path, workspace_path) {
-            return Err(format!("Failed to create directory junction: {}", e).into());
-        }
-
-        messages::verbose(&format!(
-            "Created directory junction: {} -> {}",
-            workspace_path.display(),
-            mirror_path.display()
-        ));
-        Ok(())
-    }
-}
-
-fn mirror_venv_dir_for_request(mirror_path: &Path, python_version: Option<&str>) -> PathBuf {
-    match python_version {
-        Some(version) => mirror_path
-            .join(".venvs")
-            .join(format!("python-{}", version.replace('.', "-"))),
-        None => mirror_path.join(".venv"),
-    }
-}
-
 /// Get the platform-specific path to a venv's bin/Scripts directory.
 ///
 /// `venv_dir` is the venv directory itself (e.g. `<workspace>/.venv`,
@@ -898,11 +564,6 @@ pub(crate) fn get_venv_python_path(venv_dir: &Path) -> PathBuf {
             "python3"
         }
     })
-}
-
-/// Check if `venv_dir` holds a functional virtual environment.
-pub(crate) fn venv_exists(venv_dir: &Path) -> bool {
-    dsdk_cli::workspace::venv_dir_is_functional(venv_dir)
 }
 
 /// Resolve the workspace's default venv directory, honoring a manifest's
@@ -981,36 +642,6 @@ fn python_version_matches(
         && requested.2.is_none_or(|patch| actual.2 == Some(patch)))
 }
 
-/// Return `true` when a pinned venv is healthy and matches the request.
-/// `false` means it is broken and can be recreated. A healthy version mismatch
-/// is an error because replacing it requires an explicit `--force`.
-fn existing_venv_matches_request(
-    venv_dir: &Path,
-    requested: Option<&str>,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    let Some(requested) = requested else {
-        return Ok(true);
-    };
-
-    let python = get_venv_python_path(venv_dir);
-    let actual = match read_python_version(&python) {
-        Ok(version) => version,
-        Err(_) => return Ok(false),
-    };
-    if python_version_matches(&actual, requested)? {
-        Ok(true)
-    } else {
-        Err(format!(
-            "Virtual environment at {} uses Python {}, but this manifest requires Python {}. \
-             Re-run with --force to replace it explicitly.",
-            venv_dir.display(),
-            actual,
-            requested
-        )
-        .into())
-    }
-}
-
 /// Resolve the absolute path of the system Python interpreter that the stdlib
 /// venv path would use, so the uv backend can be pinned to the same one.
 ///
@@ -1034,14 +665,13 @@ fn resolve_system_python() -> Option<PathBuf> {
     }
 }
 
-fn resolve_installed_python(
-    request: &str,
-    search_path: Option<&Path>,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
+type PythonCandidates = Vec<(PathBuf, Vec<String>)>;
+
+fn python_candidates(request: &str) -> Result<PythonCandidates, Box<dyn std::error::Error>> {
     let (major, minor, patch) = config::parse_python_version_pin(request)?;
     #[cfg(not(windows))]
     let _ = patch;
-    let mut candidates: Vec<(String, Vec<String>)> = Vec::new();
+    let mut candidates = Vec::new();
 
     #[cfg(windows)]
     {
@@ -1049,16 +679,27 @@ fn resolve_installed_python(
             Some(patch) => format!("-V:{}.{}.{}", major, minor, patch),
             None => format!("-V:{}.{}", major, minor),
         };
-        candidates.push(("py".to_string(), vec![launcher_request]));
-        candidates.push(("python".to_string(), Vec::new()));
+        candidates.push((PathBuf::from("py"), vec![launcher_request]));
+        candidates.push((PathBuf::from("python"), Vec::new()));
     }
     #[cfg(not(windows))]
     {
-        candidates.push((format!("python{}.{}", major, minor), Vec::new()));
-        candidates.push((python_command().to_string(), Vec::new()));
-        candidates.push(("python".to_string(), Vec::new()));
+        candidates.push((
+            PathBuf::from(format!("python{}.{}", major, minor)),
+            Vec::new(),
+        ));
+        candidates.push((PathBuf::from(python_command()), Vec::new()));
+        candidates.push((PathBuf::from("python"), Vec::new()));
     }
 
+    Ok(candidates)
+}
+
+fn resolve_installed_python_with(
+    request: &str,
+    search_path: Option<&Path>,
+    candidates: impl IntoIterator<Item = (PathBuf, Vec<String>)>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     for (program, prefix_args) in candidates {
         let mut command = std::process::Command::new(&program);
         command
@@ -1092,44 +733,99 @@ fn resolve_installed_python(
     .into())
 }
 
-fn resolve_python_for_repair(
-    request: &str,
-    workspace_path: Option<&Path>,
-) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-    if !uv_available() {
-        return Ok(Some(resolve_installed_python(request, workspace_path)?));
+fn resolve_uv_python(
+    uv: &Path,
+    request: Option<&str>,
+    search_path: Option<&Path>,
+    system_python: Option<&Path>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(system_python) = system_python {
+        if request.is_none_or(|request| {
+            read_python_version(system_python)
+                .ok()
+                .is_some_and(|actual| python_version_matches(&actual, request).unwrap_or(false))
+        }) {
+            return Ok(system_python.to_path_buf());
+        }
     }
 
-    let mut last_error = String::new();
-    for selection in ["--system", "--managed-python"] {
-        let output = std::process::Command::new("uv")
-            .args(["python", "find", "--no-project", selection, request])
-            .output()?;
+    if let Some(request) = request {
+        for selection in ["--system", "--managed-python"] {
+            if let Some(path) = find_uv_python(uv, request, selection, search_path)? {
+                return Ok(path);
+            }
+        }
+
+        let mut install = std::process::Command::new(uv);
+        install
+            .args(["python", "install", "--no-config", request])
+            .current_dir(search_path.unwrap_or(Path::new(".")));
+        let output = install.output()?;
         if !output.status.success() {
-            last_error = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            continue;
+            return Err(format!(
+                "uv could not provision the requested Python {}:\n{}",
+                request,
+                process_output_details(&output)
+            )
+            .into());
         }
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if path.is_empty() {
-            continue;
+
+        if let Some(path) = find_uv_python(uv, request, "--managed-python", search_path)? {
+            return Ok(path);
         }
-        let path = PathBuf::from(path);
-        let actual = read_python_version(&path)?;
-        if python_version_matches(&actual, request)? {
-            return Ok(Some(path));
-        }
+        return Err(format!(
+            "uv provisioned Python {} but could not resolve the resulting interpreter",
+            request
+        )
+        .into());
     }
 
-    Err(format!(
-        "Could not resolve requested Python {} for repair: {}",
-        request,
-        if last_error.is_empty() {
-            "no matching system or managed interpreter found"
-        } else {
-            &last_error
-        }
-    )
-    .into())
+    let path = find_uv_python(uv, "", "--system", search_path)?
+        .or_else(|| {
+            find_uv_python(uv, "", "--managed-python", search_path)
+                .ok()
+                .flatten()
+        })
+        .or_else(resolve_system_python)
+        .ok_or("uv could not resolve a Python interpreter")?;
+    Ok(path)
+}
+
+fn find_uv_python(
+    uv: &Path,
+    request: &str,
+    selection: &str,
+    search_path: Option<&Path>,
+) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    let mut command = std::process::Command::new(uv);
+    command.args(["python", "find", "--no-project", "--no-config", selection]);
+    if !request.is_empty() {
+        command.arg(request);
+    }
+    if let Some(search_path) = search_path {
+        command.current_dir(search_path);
+    }
+    let output = command.output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+
+    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(path);
+    let actual = read_python_version(&path)?;
+    if !request.is_empty() && !python_version_matches(&actual, request)? {
+        return Err(format!(
+            "uv resolved Python {} at {}, but its actual version is {}",
+            request,
+            path.display(),
+            actual
+        )
+        .into());
+    }
+    Ok(Some(path))
 }
 
 /// Check whether the `uv` binary is available on PATH.
@@ -1146,36 +842,102 @@ fn uv_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Which tool cim uses to create venvs and install packages into them.
+/// A concrete, executable Python toolchain selected from a backend policy.
 ///
-/// This is the single place that decides uv-vs-pip: both venv creation and
-/// package installation go through it, so the two can no longer drift out of
-/// sync the way two independent `uv_available()` checks could.
-enum PythonBackend {
-    Uv { python: Option<String> },
-    Pip { python: Option<PathBuf> },
+/// The name deliberately differs from `config::PythonBackend`, which is a
+/// user-facing policy that can still contain `auto`.
+#[derive(Debug, Clone)]
+enum ResolvedPythonBackend {
+    Uv {
+        executable: PathBuf,
+        python: PathBuf,
+    },
+    Pip {
+        python: PathBuf,
+    },
 }
 
-impl PythonBackend {
+impl ResolvedPythonBackend {
     /// Detect the backend and resolve an installed interpreter when required.
     /// Unpinned work falls back to the historical host `python3` path.
     fn resolve(
+        policy: config::PythonBackend,
         request: Option<&str>,
         search_path: Option<&Path>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        if uv_available() {
-            let python = if let Some(request) = request {
-                Some(request.to_string())
-            } else {
-                resolve_system_python().map(|path| path.to_string_lossy().into_owned())
-            };
-            Ok(PythonBackend::Uv { python })
-        } else if let Some(request) = request {
-            Ok(PythonBackend::Pip {
-                python: Some(resolve_installed_python(request, search_path)?),
-            })
-        } else {
-            Ok(PythonBackend::Pip { python: None })
+        let uv = uv_available().then(|| PathBuf::from("uv"));
+        let system_python = resolve_system_python();
+        Self::resolve_with(
+            policy,
+            request,
+            search_path,
+            uv.as_deref(),
+            system_python.as_deref(),
+        )
+    }
+
+    fn resolve_with(
+        policy: config::PythonBackend,
+        request: Option<&str>,
+        search_path: Option<&Path>,
+        uv_executable: Option<&Path>,
+        system_python: Option<&Path>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let effective = match policy {
+            config::PythonBackend::Auto => {
+                if uv_executable.is_some() {
+                    config::PythonBackend::Uv
+                } else {
+                    config::PythonBackend::Pip
+                }
+            }
+            explicit => explicit,
+        };
+
+        match effective {
+            config::PythonBackend::Pip => {
+                let python = match request {
+                    Some(request) => {
+                        let mut candidates = python_candidates(request)?;
+                        if let Some(system_python) = system_python {
+                            candidates.insert(0, (system_python.to_path_buf(), Vec::new()));
+                        }
+                        resolve_installed_python_with(request, search_path, candidates)?
+                    }
+                    None => system_python
+                        .map(Path::to_path_buf)
+                        .or_else(resolve_system_python)
+                        .unwrap_or_else(|| PathBuf::from(python_command())),
+                };
+                Ok(Self::Pip { python })
+            }
+            config::PythonBackend::Uv => {
+                let Some(uv) = uv_executable else {
+                    return Err(
+                        "Python backend 'uv' is required, but the uv executable was not found."
+                            .into(),
+                    );
+                };
+                let python = resolve_uv_python(uv, request, search_path, system_python)?;
+                Ok(Self::Uv {
+                    executable: uv.to_path_buf(),
+                    python,
+                })
+            }
+            config::PythonBackend::Auto => unreachable!("auto was resolved above"),
+        }
+    }
+
+    fn effective_backend(&self) -> EffectivePythonBackend {
+        match self {
+            Self::Uv { .. } => EffectivePythonBackend::Uv,
+            Self::Pip { .. } => EffectivePythonBackend::Pip,
+        }
+    }
+
+    fn interpreter(&self) -> &Path {
+        match self {
+            Self::Uv { python, .. } | Self::Pip { python } => python,
         }
     }
 
@@ -1190,17 +952,17 @@ impl PythonBackend {
             // `--seed` installs pip/setuptools/wheel, matching the ensurepip
             // step the stdlib fallback below performs.
             //
-            // Pinned work delegates the exact request to uv, including uv's
-            // normal interpreter acquisition policy. Unpinned work keeps the
-            // historical host-python behavior so adding uv does not change
-            // which interpreter existing manifests use.
-            PythonBackend::Uv { python } => {
-                let mut command = std::process::Command::new("uv");
-                command.arg("venv").arg("--seed");
-                if let Some(python) = python {
-                    command.arg("--python").arg(python);
-                }
-                let output = command.arg(venv_path).output()?;
+            // Resolution has already selected or provisioned the concrete
+            // interpreter and verified its version. Passing its path keeps
+            // venv creation on that exact selection.
+            Self::Uv { executable, python } => {
+                let output = std::process::Command::new(executable)
+                    .arg("venv")
+                    .arg("--seed")
+                    .arg("--python")
+                    .arg(python)
+                    .arg(venv_path)
+                    .output()?;
 
                 if !output.status.success() {
                     return Err(format!(
@@ -1211,12 +973,8 @@ impl PythonBackend {
                 }
                 Ok(())
             }
-            PythonBackend::Pip { python } => {
-                let selected = python
-                    .as_ref()
-                    .map(|path| path.as_os_str().to_owned())
-                    .unwrap_or_else(|| python_command().into());
-                let output = std::process::Command::new(&selected)
+            Self::Pip { python } => {
+                let output = std::process::Command::new(python)
                     .args(["-m", "venv"])
                     .arg(venv_path)
                     .output()?;
@@ -1302,22 +1060,23 @@ impl PythonBackend {
             .parent() // bin/ or Scripts/
             .and_then(Path::parent); // the venv root itself
         match self {
-            PythonBackend::Uv { .. } => {
-                pip_install_uv(venv_python, install_args, cwd, mode, venv_dir)
+            Self::Uv { executable, .. } => {
+                pip_install_uv(executable, venv_python, install_args, cwd, mode, venv_dir)
             }
-            PythonBackend::Pip { .. } => pip_install_pip(venv_python, install_args, cwd, venv_dir),
+            Self::Pip { .. } => pip_install_pip(venv_python, install_args, cwd, venv_dir),
         }
     }
 }
 
 fn pip_install_uv(
+    uv_executable: &Path,
     venv_python: &Path,
     install_args: &[String],
     cwd: &Path,
     mode: &str,
     venv_dir: Option<&Path>,
 ) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
-    let mut command = std::process::Command::new("uv");
+    let mut command = std::process::Command::new(uv_executable);
     command.args(["pip", "install", "--system-certs", "--refresh"]);
     match venv_dir {
         Some(venv_dir) => {
@@ -1331,7 +1090,7 @@ fn pip_install_uv(
         }
     }
     if mode == "relaxed" || mode == "auto" {
-        for host in PythonBackend::PYPI_HOSTS {
+        for host in ResolvedPythonBackend::PYPI_HOSTS {
             command.arg("--allow-insecure-host").arg(host);
         }
     }
@@ -1373,11 +1132,11 @@ fn pip_install_pip(
     command
         .args(["-m", "pip", "install"])
         .arg("--trusted-host")
-        .arg(PythonBackend::PYPI_HOSTS[0])
+        .arg(ResolvedPythonBackend::PYPI_HOSTS[0])
         .arg("--trusted-host")
-        .arg(PythonBackend::PYPI_HOSTS[1])
+        .arg(ResolvedPythonBackend::PYPI_HOSTS[1])
         .arg("--trusted-host")
-        .arg(PythonBackend::PYPI_HOSTS[2])
+        .arg(ResolvedPythonBackend::PYPI_HOSTS[2])
         .args(install_args)
         .current_dir(cwd)
         .status()
@@ -1390,98 +1149,744 @@ fn pip_install_pip(
         })
 }
 
-/// Create a Python venv at the given directory (the venv directory itself,
-/// not a base directory -- see [`get_venv_bin_dir`]).
-fn run_python_venv_creation(
-    venv_path: &Path,
-    python_version: Option<&str>,
+const PYTHON_ENVIRONMENT_STATE_FILE: &str = ".cim-python-environment.yml";
+const PYTHON_ENVIRONMENT_INVALID_FILE: &str = ".cim-python-environment.invalid";
+pub(crate) const DOCS_VENV_PATH: &str = ".cim/docs/.venv";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PythonRuntimeFacts {
+    version: String,
+    implementation_tag: String,
+    os: String,
+    architecture: String,
+}
+
+fn read_python_runtime_facts(
+    python: &Path,
+) -> Result<PythonRuntimeFacts, Box<dyn std::error::Error>> {
+    let script = r#"
+import platform
+import sys
+version = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+if sys.version_info.releaselevel != "final":
+    tags = {"alpha": "a", "beta": "b", "candidate": "rc"}
+    version += tags[sys.version_info.releaselevel] + str(sys.version_info.serial)
+print("cim-python-version=" + version)
+print("cim-python-implementation=" + (sys.implementation.cache_tag or sys.implementation.name))
+print("cim-python-os=" + platform.system())
+print("cim-python-architecture=" + platform.machine())
+"#;
+    let output = std::process::Command::new(python)
+        .args(["-c", script])
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "Failed to query Python interpreter {}: {}",
+            python.display(),
+            process_output_details(&output)
+        )
+        .into());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value = |prefix: &str| {
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    Ok(PythonRuntimeFacts {
+        version: value("cim-python-version=")
+            .ok_or("Python interpreter did not report its version")?,
+        implementation_tag: value("cim-python-implementation=")
+            .ok_or("Python interpreter did not report its implementation")?,
+        os: value("cim-python-os=")
+            .ok_or("Python interpreter did not report its operating system")?,
+        architecture: value("cim-python-architecture=")
+            .ok_or("Python interpreter did not report its architecture")?,
+    })
+}
+
+fn build_python_environment_plan(
+    scope: PythonEnvironmentScope,
+    environment_path: PathBuf,
+    requested_version: Option<&str>,
+    requested_backend: config::PythonBackend,
+    selected_profiles: &[String],
+    dependencies: DependencyPlan,
     search_path: Option<&Path>,
+) -> Result<(ResolvedPythonBackend, PythonEnvironmentPlan), Box<dyn std::error::Error>> {
+    let backend =
+        ResolvedPythonBackend::resolve(requested_backend, requested_version, search_path)?;
+    let facts = read_python_runtime_facts(backend.interpreter())?;
+    if let Some(requested) = requested_version {
+        if !python_version_matches(&facts.version, requested)? {
+            return Err(format!(
+                "Resolved interpreter {} has Python {}, but {} was requested",
+                backend.interpreter().display(),
+                facts.version,
+                requested
+            )
+            .into());
+        }
+    }
+    let runtime = ResolvedPythonRuntime::from_effective_backend(
+        backend.effective_backend(),
+        facts.version,
+        facts.implementation_tag,
+        facts.os,
+        facts.architecture,
+        backend.interpreter(),
+    );
+    let plan = PythonEnvironmentRequest::new(
+        scope,
+        environment_path.clone(),
+        requested_version.map(str::to_owned),
+        requested_backend,
+        runtime,
+        selected_profiles.iter().cloned(),
+        dependencies,
+    )
+    .plan();
+    Ok((backend, plan))
+}
+
+fn mirror_environment_plan(
+    mirror_path: &Path,
+    requested_version: Option<&str>,
+    requested_backend: config::PythonBackend,
+    selected_profiles: &[String],
+    dependencies: DependencyPlan,
+    search_path: Option<&Path>,
+) -> Result<(ResolvedPythonBackend, PythonEnvironmentPlan), Box<dyn std::error::Error>> {
+    let provisional_path = mirror_path.join(".venvs").join("pending");
+    let (backend, provisional) = build_python_environment_plan(
+        PythonEnvironmentScope::Mirror,
+        provisional_path,
+        requested_version,
+        requested_backend,
+        selected_profiles,
+        dependencies,
+        search_path,
+    )?;
+    let mirror_venv_path = mirror_venv_dir_for_plan(mirror_path, &provisional);
+    let plan = PythonEnvironmentRequest::new(
+        PythonEnvironmentScope::Mirror,
+        mirror_venv_path,
+        requested_version.map(str::to_owned),
+        requested_backend,
+        provisional.resolved_runtime().clone(),
+        selected_profiles.iter().cloned(),
+        provisional.dependencies().clone(),
+    )
+    .plan();
+    Ok((backend, plan))
+}
+
+fn mirror_venv_dir_for_plan(mirror_path: &Path, plan: &PythonEnvironmentPlan) -> PathBuf {
+    match plan.requested_python_version() {
+        Some(version) => mirror_path.join(".venvs").join(format!(
+            "python-{}-{}",
+            version.replace('.', "-"),
+            plan.identity().fingerprint()
+        )),
+        None => mirror_path.join(".venv"),
+    }
+}
+
+fn environment_state_path(venv_dir: &Path) -> PathBuf {
+    venv_dir.join(PYTHON_ENVIRONMENT_STATE_FILE)
+}
+
+fn read_environment_state(
+    venv_dir: &Path,
+) -> Result<Option<PythonEnvironmentState>, Box<dyn std::error::Error>> {
+    match std::fs::read_to_string(environment_state_path(venv_dir)) {
+        Ok(serialized) => PythonEnvironmentState::from_yaml(&serialized)
+            .map(Some)
+            .map_err(|error| {
+                format!(
+                    "Virtual environment at {} has invalid Python environment state: {}",
+                    venv_dir.display(),
+                    error
+                )
+                .into()
+            }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "Failed to read Python environment state at {}: {}",
+            venv_dir.display(),
+            error
+        )
+        .into()),
+    }
+}
+
+fn write_environment_state(
+    venv_dir: &Path,
+    plan: &PythonEnvironmentPlan,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    messages::status(&format!(
-        "Creating Python virtual environment at {}...",
-        venv_path.display()
+    let serialized = plan.state().to_yaml()?;
+    let state_path = environment_state_path(venv_dir);
+    let temporary_path = venv_dir.join(format!(
+        ".cim-python-environment-{}.tmp",
+        std::process::id()
     ));
-
-    PythonBackend::resolve(python_version, search_path)?.create_venv(venv_path)?;
-
-    messages::verbose("Virtual environment created successfully");
+    std::fs::write(&temporary_path, serialized)?;
+    if let Err(error) =
+        PublishedPath::publish(&temporary_path, &state_path).and_then(|state| state.commit())
+    {
+        let _ = std::fs::remove_file(&temporary_path);
+        return Err(format!(
+            "Failed to publish Python environment state at {}: {}",
+            state_path.display(),
+            error
+        )
+        .into());
+    }
     Ok(())
 }
 
-/// Attempt to repair `venv_dir` without deleting anything installed in its
-/// `site-packages` -- used by `cim install pip --repair` (see
-/// `handle_pip_repair`) before that command ever resorts to a full
-/// wipe-and-recreate.
-///
-/// The common breakage this fixes: a venv's own interpreter (`bin/python3`
-/// etc.) is a symlink into whatever python installation created it, so
-/// upgrading or removing that installation leaves a dangling symlink even
-/// though `pyvenv.cfg` and `site-packages` are still perfectly intact.
-/// Repointing the interpreter at the requested Python (or the system Python
-/// for unpinned work) and re-running `ensurepip` brings the venv back to life
-/// without touching any already-installed third-party package.
-///
-/// Returns `Ok(true)` if the venv is functional after the attempt (whether
-/// or not repair was actually needed), `Ok(false)` if it's still broken and
-/// a full recreate is required.
-pub(crate) fn repair_venv_in_place(venv_dir: &Path) -> Result<bool, Box<dyn std::error::Error>> {
-    repair_venv_in_place_with_python(venv_dir, None, None)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExistingEnvironmentDisposition {
+    MissingOrBroken,
+    Matching,
+    LegacyCompatible,
 }
 
-fn repair_venv_in_place_with_python(
-    venv_dir: &Path,
-    python_version: Option<&str>,
-    workspace_path: Option<&Path>,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    if dsdk_cli::workspace::venv_is_deeply_functional(venv_dir) {
-        return existing_venv_matches_request(venv_dir, python_version);
+fn uses_legacy_shared_environment(plan: &PythonEnvironmentPlan) -> bool {
+    plan.scope() == PythonEnvironmentScope::Mirror && plan.requested_python_version().is_none()
+}
+
+fn inspect_existing_environment(
+    plan: &PythonEnvironmentPlan,
+    force: bool,
+) -> Result<ExistingEnvironmentDisposition, Box<dyn std::error::Error>> {
+    let environment_path = plan.environment_path();
+    if std::fs::symlink_metadata(environment_path).is_err() {
+        return Ok(ExistingEnvironmentDisposition::MissingOrBroken);
+    }
+    match std::fs::read_to_string(environment_path.join(PYTHON_ENVIRONMENT_INVALID_FILE)) {
+        Ok(_) => return Ok(ExistingEnvironmentDisposition::MissingOrBroken),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            return Err(format!(
+                "Failed to inspect invalidated Python environment marker at {}: {}",
+                environment_path.display(),
+                error
+            )
+            .into())
+        }
+        Err(_) => {}
     }
 
-    if let Some(stale_home) = dsdk_cli::workspace::pyvenv_cfg_stale_home(venv_dir) {
-        messages::verbose(&format!(
-            "In-place repair: pyvenv.cfg home '{}' no longer exists, repointing interpreter",
-            stale_home.display()
-        ));
-    }
-
-    let selected_python = match python_version {
-        Some(request) => resolve_python_for_repair(request, workspace_path)?,
-        None => resolve_system_python(),
+    let state = match read_environment_state(environment_path) {
+        Ok(state) => state,
+        Err(error) if !force => {
+            return Err(format!(
+                "{} Use --force to replace the environment and state explicitly.",
+                error
+            )
+            .into())
+        }
+        Err(_) => return Ok(ExistingEnvironmentDisposition::MissingOrBroken),
     };
-    let Some(system_python) = selected_python else {
-        return Ok(false);
+    let has_state = state.is_some();
+    if let Some(state) = state {
+        if !plan.matches_state(&state) {
+            if uses_legacy_shared_environment(plan) {
+                // Preserve the historical aggregate semantics of the one unpinned
+                // shared environment, but continue validating its runtime below.
+            } else if force {
+                return Ok(ExistingEnvironmentDisposition::MissingOrBroken);
+            } else {
+                return Err(format!(
+                    "Virtual environment at {} has a different Python environment identity \
+                     (runtime, backend, profiles, or dependencies). Use --force to replace it.",
+                    environment_path.display()
+                )
+                .into());
+            }
+        }
+    }
+
+    if !dsdk_cli::workspace::venv_is_deeply_functional(environment_path) {
+        return Ok(ExistingEnvironmentDisposition::MissingOrBroken);
+    }
+    let python = get_venv_python_path(environment_path);
+    let actual = match read_python_runtime_facts(&python) {
+        Ok(actual) => actual,
+        Err(_) => return Ok(ExistingEnvironmentDisposition::MissingOrBroken),
     };
-
-    let python_exe = get_venv_python_path(venv_dir);
-    if python_exe.symlink_metadata().is_ok() {
-        std::fs::remove_file(&python_exe)?;
+    let runtime = plan.resolved_runtime();
+    if actual.version != runtime.actual_python_version()
+        || !actual
+            .implementation_tag
+            .eq_ignore_ascii_case(runtime.implementation_tag())
+        || !actual.os.eq_ignore_ascii_case(runtime.os())
+        || !actual
+            .architecture
+            .eq_ignore_ascii_case(runtime.architecture())
+    {
+        if force {
+            return Ok(ExistingEnvironmentDisposition::MissingOrBroken);
+        }
+        return Err(format!(
+            "Virtual environment at {} uses {} {} on {}/{}, but the resolved plan uses {} {} \
+             on {}/{}. Use --force to replace it.",
+            environment_path.display(),
+            actual.implementation_tag,
+            actual.version,
+            actual.os,
+            actual.architecture,
+            runtime.implementation_tag(),
+            runtime.actual_python_version(),
+            runtime.os(),
+            runtime.architecture()
+        )
+        .into());
     }
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&system_python, &python_exe)?;
-    #[cfg(windows)]
-    std::fs::copy(&system_python, &python_exe)?;
 
-    if let Some(parent) = system_python.parent() {
-        rewrite_pyvenv_cfg_home(venv_dir, parent);
-    }
-
-    // Re-bootstrap pip. This reinstalls pip itself but never touches
-    // anything else already present in site-packages.
-    let ensurepip_output = std::process::Command::new(&python_exe)
-        .args(["-m", "ensurepip", "--upgrade"])
-        .output()?;
-    if !ensurepip_output.status.success() {
-        messages::verbose(&format!(
-            "In-place repair: ensurepip reported an issue:\n{}",
-            String::from_utf8_lossy(&ensurepip_output.stderr)
-        ));
-    }
-
-    if dsdk_cli::workspace::venv_is_deeply_functional(venv_dir) {
-        existing_venv_matches_request(venv_dir, python_version)
+    if has_state && !uses_legacy_shared_environment(plan) {
+        Ok(ExistingEnvironmentDisposition::Matching)
     } else {
-        Ok(false)
+        Ok(ExistingEnvironmentDisposition::LegacyCompatible)
     }
+}
+
+fn sibling_path(path: &Path, role: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "python-environment".to_string());
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    path.with_file_name(format!(
+        ".{}.cim-{}-{}-{}",
+        name,
+        role,
+        std::process::id(),
+        nonce
+    ))
+}
+
+fn remove_path(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug)]
+struct PublishedPath {
+    target: PathBuf,
+    backup: PathBuf,
+    had_existing: bool,
+    active: bool,
+}
+
+impl PublishedPath {
+    fn begin_at(target: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let backup = sibling_path(target, "backup");
+        let had_existing = std::fs::symlink_metadata(target).is_ok();
+        if had_existing {
+            std::fs::rename(target, &backup).map_err(|error| {
+                format!(
+                    "Failed to retain existing path {} before replacement: {}",
+                    target.display(),
+                    error
+                )
+            })?;
+        }
+        Ok(Self {
+            target: target.to_path_buf(),
+            backup,
+            had_existing,
+            active: true,
+        })
+    }
+
+    fn publish(staged: &Path, target: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::publish_with(staged, target, |source, destination| {
+            std::fs::rename(source, destination)
+        })
+    }
+
+    fn publish_with(
+        staged: &Path,
+        target: &Path,
+        mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let backup = sibling_path(target, "backup");
+        let had_existing = std::fs::symlink_metadata(target).is_ok();
+        if had_existing {
+            rename(target, &backup).map_err(|error| {
+                format!(
+                    "Failed to retain existing path {} before publication: {}",
+                    target.display(),
+                    error
+                )
+            })?;
+        }
+        if let Err(error) = rename(staged, target) {
+            if had_existing {
+                if let Err(rollback_error) = std::fs::rename(&backup, target) {
+                    return Err(format!(
+                        "Failed to publish {} at {}: {}; rollback also failed: {}",
+                        staged.display(),
+                        target.display(),
+                        error,
+                        rollback_error
+                    )
+                    .into());
+                }
+            }
+            return Err(format!(
+                "Failed to publish {} at {}: {}",
+                staged.display(),
+                target.display(),
+                error
+            )
+            .into());
+        }
+        Ok(Self {
+            target: target.to_path_buf(),
+            backup,
+            had_existing,
+            active: true,
+        })
+    }
+
+    fn commit(mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.active = false;
+        if self.had_existing {
+            if let Err(error) = remove_path(&self.backup) {
+                messages::info(&format!(
+                    "Note: could not remove superseded Python environment at {}: {}",
+                    self.backup.display(),
+                    error
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn rollback(mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.active {
+            return Ok(());
+        }
+        remove_path(&self.target)?;
+        if self.had_existing {
+            std::fs::rename(&self.backup, &self.target)?;
+        }
+        self.active = false;
+        Ok(())
+    }
+}
+
+fn verify_planned_environment(
+    venv_dir: &Path,
+    plan: &PythonEnvironmentPlan,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let actual = read_python_runtime_facts(&get_venv_python_path(venv_dir))?;
+    let expected = plan.resolved_runtime();
+    if actual.version != expected.actual_python_version()
+        || !actual
+            .implementation_tag
+            .eq_ignore_ascii_case(expected.implementation_tag())
+        || !actual.os.eq_ignore_ascii_case(expected.os())
+        || !actual
+            .architecture
+            .eq_ignore_ascii_case(expected.architecture())
+    {
+        return Err(format!(
+            "Created virtual environment at {} uses {} {} on {}/{}, but the resolved \
+             interpreter is {} {} on {}/{}",
+            venv_dir.display(),
+            actual.implementation_tag,
+            actual.version,
+            actual.os,
+            actual.architecture,
+            expected.implementation_tag(),
+            expected.actual_python_version(),
+            expected.os(),
+            expected.architecture()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_in_place_environment(
+    venv_dir: &Path,
+    validate_dependencies: &dyn Fn() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Err(validation_error) = validate_dependencies() else {
+        return Ok(());
+    };
+
+    let state_path = environment_state_path(venv_dir);
+    let invalidation_result = match std::fs::remove_file(&state_path) {
+        Ok(()) => "The stale environment state was removed".to_string(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            "No environment state remains".to_string()
+        }
+        Err(error) => format!(
+            "The stale environment state could not be removed from {}: {}",
+            state_path.display(),
+            error
+        ),
+    };
+    let marker_result =
+        match std::fs::write(venv_dir.join(PYTHON_ENVIRONMENT_INVALID_FILE), "invalid\n") {
+            Ok(()) => "The environment is marked for staged replacement".to_string(),
+            Err(error) => format!(
+                "The invalid environment marker could not be written: {}",
+                error
+            ),
+        };
+    Err(format!(
+        "Python dependency inputs changed after packages were installed into {}: {}. {}. {}.",
+        venv_dir.display(),
+        validation_error,
+        invalidation_result,
+        marker_result
+    )
+    .into())
+}
+
+fn prepare_complete_environment(
+    backend: &ResolvedPythonBackend,
+    plan: &PythonEnvironmentPlan,
+    install_args: &[String],
+    cwd: &Path,
+    cert_validation: Option<&str>,
+    validate_dependencies: &dyn Fn() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<PublishedPath, Box<dyn std::error::Error>> {
+    let target = plan.environment_path();
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let publication = PublishedPath::begin_at(target)?;
+    let result = (|| {
+        backend.create_venv(target)?;
+        verify_planned_environment(target, plan)?;
+        if !install_args.is_empty() {
+            let staged_python = get_venv_python_path(target);
+            run_pip_install_with_backend(
+                backend,
+                &staged_python,
+                install_args,
+                cwd,
+                cert_validation,
+            )?;
+        }
+        validate_dependencies()?;
+        write_environment_state(target, plan)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        return match publication.rollback() {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(format!(
+                "{}; restoring the previous Python environment also failed: {}",
+                error, rollback_error
+            )
+            .into()),
+        };
+    }
+    Ok(publication)
+}
+
+fn update_direct_environment(
+    backend: &ResolvedPythonBackend,
+    plan: &PythonEnvironmentPlan,
+    install_args: &[String],
+    cwd: &Path,
+    cert_validation: Option<&str>,
+    force: bool,
+    validate_dependencies: impl Fn() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _lock = crate::venv_lock::MirrorLock::acquire_entry(plan.environment_path())?;
+    let disposition = inspect_existing_environment(plan, force)?;
+    if !force {
+        match disposition {
+            ExistingEnvironmentDisposition::Matching => {
+                if !install_args.is_empty() {
+                    run_pip_install_with_backend(
+                        backend,
+                        &get_venv_python_path(plan.environment_path()),
+                        install_args,
+                        cwd,
+                        cert_validation,
+                    )?;
+                }
+                validate_in_place_environment(plan.environment_path(), &validate_dependencies)?;
+                return Ok(());
+            }
+            ExistingEnvironmentDisposition::LegacyCompatible => {
+                if !install_args.is_empty() {
+                    run_pip_install_with_backend(
+                        backend,
+                        &get_venv_python_path(plan.environment_path()),
+                        install_args,
+                        cwd,
+                        cert_validation,
+                    )?;
+                }
+                validate_in_place_environment(plan.environment_path(), &validate_dependencies)?;
+                if !uses_legacy_shared_environment(plan) {
+                    write_environment_state(plan.environment_path(), plan)?;
+                }
+                return Ok(());
+            }
+            ExistingEnvironmentDisposition::MissingOrBroken => {}
+        }
+    }
+
+    prepare_complete_environment(
+        backend,
+        plan,
+        install_args,
+        cwd,
+        cert_validation,
+        &validate_dependencies,
+    )?
+    .commit()
+}
+
+#[cfg(unix)]
+fn create_directory_symlink(target: &Path, link: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::os::unix::fs::symlink(target, link)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_directory_symlink(target: &Path, link: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    std::os::windows::fs::symlink_dir(target, link)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_symlink_environment(
+    workspace_link: &Path,
+    backend: &ResolvedPythonBackend,
+    plan: &PythonEnvironmentPlan,
+    install_args: &[String],
+    cwd: &Path,
+    cert_validation: Option<&str>,
+    force: bool,
+    validate_dependencies: impl Fn() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let environment_path = plan.environment_path();
+    let _environment_lock = crate::venv_lock::MirrorLock::acquire(environment_path)?;
+    let _workspace_lock = crate::venv_lock::MirrorLock::acquire_entry(workspace_link)?;
+
+    let mut replace_link = true;
+    match std::fs::symlink_metadata(workspace_link) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let targets_expected = symlink_targets(workspace_link, environment_path)?;
+            if !targets_expected {
+                if !force {
+                    return Err(format!(
+                        "{} points at a different shared environment than this plan requires \
+                         ({}). Use --force to switch it explicitly.",
+                        workspace_link.display(),
+                        environment_path.display()
+                    )
+                    .into());
+                }
+            } else {
+                replace_link = force;
+            }
+        }
+        Ok(_) if !force => {
+            return Err(format!(
+                "{} exists but is not a symlink. Use --force to replace it explicitly.",
+                workspace_link.display()
+            )
+            .into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let disposition = inspect_existing_environment(plan, force)?;
+    let mut environment_publication = None;
+    if force || disposition == ExistingEnvironmentDisposition::MissingOrBroken {
+        let publication = prepare_complete_environment(
+            backend,
+            plan,
+            install_args,
+            cwd,
+            cert_validation,
+            &validate_dependencies,
+        )?;
+        environment_publication = Some(publication);
+    } else if disposition == ExistingEnvironmentDisposition::LegacyCompatible {
+        if !install_args.is_empty() {
+            run_pip_install_with_backend(
+                backend,
+                &get_venv_python_path(environment_path),
+                install_args,
+                cwd,
+                cert_validation,
+            )?;
+        }
+        validate_in_place_environment(environment_path, &validate_dependencies)?;
+        if !uses_legacy_shared_environment(plan) {
+            write_environment_state(environment_path, plan)?;
+        }
+    } else {
+        if !install_args.is_empty() {
+            run_pip_install_with_backend(
+                backend,
+                &get_venv_python_path(environment_path),
+                install_args,
+                cwd,
+                cert_validation,
+            )?;
+        }
+        validate_in_place_environment(environment_path, &validate_dependencies)?;
+    }
+
+    let mut link_publication = None;
+    if replace_link {
+        if let Some(parent) = workspace_link.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let staged_link = sibling_path(workspace_link, "link-staging");
+        if let Err(error) = create_directory_symlink(environment_path, &staged_link) {
+            if let Some(publication) = environment_publication {
+                let _ = publication.rollback();
+            }
+            return Err(error);
+        }
+        match PublishedPath::publish(&staged_link, workspace_link) {
+            Ok(publication) => link_publication = Some(publication),
+            Err(error) => {
+                let _ = remove_path(&staged_link);
+                if let Some(publication) = environment_publication {
+                    let _ = publication.rollback();
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    if let Some(publication) = link_publication {
+        publication.commit()?;
+    }
+    if let Some(publication) = environment_publication {
+        publication.commit()?;
+    }
+    Ok(())
 }
 
 /// Rewrite `pyvenv.cfg`'s `home = ` line to `new_home`, if present. Best
@@ -1509,26 +1914,6 @@ fn rewrite_pyvenv_cfg_home(venv_dir: &Path, new_home: &Path) {
     }
 }
 
-/// Create a Python virtual environment at the given venv directory.
-pub(crate) fn create_virtual_environment(
-    venv_path: &Path,
-    python_version: Option<&str>,
-    search_path: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if venv_exists(venv_path) {
-        if existing_venv_matches_request(venv_path, python_version)? {
-            messages::info(&format!(
-                "Virtual environment already exists at {}",
-                venv_path.display()
-            ));
-            return Ok(());
-        }
-        std::fs::remove_dir_all(venv_path)?;
-    }
-
-    run_python_venv_creation(venv_path, python_version, search_path)
-}
-
 /// Detect if we're running in a container environment
 pub(crate) fn is_container_environment() -> bool {
     // Check for common container indicators
@@ -1539,149 +1924,59 @@ pub(crate) fn is_container_environment() -> bool {
             .unwrap_or(false)
 }
 
-/// Check if sphinx-build is available in system PATH
-pub(crate) fn is_sphinx_available() -> bool {
-    std::process::Command::new("sphinx-build")
-        .arg("--version")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
-}
-
 /// Ensure documentation dependencies are available in virtual environment
 pub(crate) fn ensure_docs_dependencies(
     workspace_path: &Path,
-    direnv_cfg: Option<&config::DirenvConfig>,
+    _direnv_cfg: Option<&config::DirenvConfig>,
     python_version: Option<&str>,
+    python_backend: config::PythonBackend,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // In container environments, check if sphinx is globally available
-    if is_container_environment() && python_version.is_none() {
-        if is_sphinx_available() {
-            messages::status("Container environment detected. Using system sphinx-build.");
-            return Ok(());
-        } else {
-            return Err("Sphinx not found in container. Install with: apt-get install python3-sphinx or pip3 install sphinx".into());
+    let dependency_files =
+        dsdk_cli::workspace::discover_dependency_files(workspace_path, PYTHON_DEPS_FILE);
+    let resolved = if dependency_files.is_empty() {
+        messages::status("No python-dependencies.yml found; using CIM documentation defaults");
+        let packages = vec![
+            "sphinx".to_string(),
+            "sphinx-rtd-theme".to_string(),
+            "myst-parser".to_string(),
+            "sphinx-autobuild".to_string(),
+        ];
+        ResolvedWorkspaceDependencies {
+            dependency_plan: DependencyPlan::from_packages(packages.iter().cloned()),
+            selected_profile_labels: vec!["docs from CIM defaults".to_string()],
+            source_labels: vec!["CIM documentation defaults".to_string()],
+            packages,
+            requirements_files: Vec::new(),
+            has_editable_local_sources: false,
+            resolution: WorkspaceDependencyResolution::Immutable,
         }
-    }
-
-    let venv_dir = resolve_venv_dir(workspace_path, direnv_cfg);
-
-    // Check if virtual environment exists and has sphinx-build
-    if venv_exists(&venv_dir) {
-        let version_matches = existing_venv_matches_request(&venv_dir, python_version)?;
-        let sphinx_build_name = if cfg!(windows) {
-            "sphinx-build.exe"
-        } else {
-            "sphinx-build"
-        };
-        let sphinx_build_path = get_venv_bin_dir(&venv_dir).join(sphinx_build_name);
-        if version_matches && sphinx_build_path.exists() {
-            // Virtual environment exists and has sphinx, we're good
-            return Ok(());
-        }
-    }
-
-    messages::status("Documentation dependencies not found. Setting up virtual environment...");
-
-    // Create virtual environment if it doesn't exist
-    create_virtual_environment(&venv_dir, python_version, Some(workspace_path))?;
-
-    // Install required packages
-    let python_deps_path = workspace_path.join(PYTHON_DEPS_FILE);
-
-    // Load Python dependencies configuration and determine which profile to use
-    let (packages, profile_source) = match config::load_python_dependencies(&python_deps_path) {
-        Ok(python_deps) => {
-            // For documentation, prefer 'docs' profile, then default profile
-            let profile_name = if python_deps.profiles.contains_key("docs") {
-                "docs"
-            } else {
-                &python_deps.default
-            };
-
-            if let Some(profile) = python_deps.profiles.get(profile_name) {
-                let source = format!("profile '{}' from python-dependencies.yml", profile_name);
-                (profile.packages.clone(), source)
-            } else {
-                messages::info(&format!(
-                    "Profile '{}' not found in python-dependencies.yml",
-                    profile_name
-                ));
-                messages::info("Falling back to hardcoded documentation packages");
-                // Fallback to hardcoded packages
-                let packages = vec![
-                    "sphinx".to_string(),
-                    "sphinx-rtd-theme".to_string(),
-                    "myst-parser".to_string(),
-                    "sphinx-autobuild".to_string(),
-                ];
-                (packages, "hardcoded defaults".to_string())
-            }
-        }
-        Err(e) => {
-            messages::info(&format!("Could not load python-dependencies.yml: {}", e));
-            messages::info("Falling back to hardcoded documentation packages");
-            // Fallback to hardcoded packages
-            let packages = vec![
-                "sphinx".to_string(),
-                "sphinx-rtd-theme".to_string(),
-                "myst-parser".to_string(),
-                "sphinx-autobuild".to_string(),
-            ];
-            (packages, "hardcoded defaults".to_string())
-        }
+    } else {
+        resolve_workspace_docs_dependencies(workspace_path, &dependency_files)?
     };
 
-    messages::status(&format!(
-        "Installing documentation dependencies from {}",
-        profile_source
-    ));
-    install_pip_packages(&packages, None, direnv_cfg, None)?;
-    Ok(())
-}
-
-/// Resolve a workspace path from an optional override, falling back to the
-/// current workspace, and verify a virtual environment exists in it. Returns
-/// the resolved workspace path alongside its venv's python interpreter.
-fn resolve_venv_python(
-    workspace_path_override: Option<&Path>,
-    direnv_cfg: Option<&config::DirenvConfig>,
-) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
-    let workspace_path = match workspace_path_override {
-        Some(path) => path.to_path_buf(),
-        None => match get_current_workspace() {
-            Ok(path) => path,
-            Err(_) => {
-                return Err(
-                    "Could not finish setting up Python packages: workspace not found".into(),
-                );
-            }
+    let mirror_path = resolve_mirror(None);
+    let docs_direnv = config::DirenvConfig {
+        used: true,
+        venv_path: Some(DOCS_VENV_PATH.to_string()),
+    };
+    install_resolved_workspace_dependencies(
+        workspace_path,
+        &PipInstallOptions {
+            force: false,
+            symlink: false,
+            profile_override: None,
+            mirror_path: &mirror_path,
+            direnv_cfg: Some(&docs_direnv),
+            python_version,
+            python_backend,
+            cert_validation: None,
         },
-    };
-
-    let venv_dir = resolve_venv_dir(&workspace_path, direnv_cfg);
-    if !venv_exists(&venv_dir) {
-        return Err(
-            "Could not finish setting up Python packages: virtual environment not found".into(),
-        );
-    }
-
-    let venv_python = get_venv_python_path(&venv_dir);
-    Ok((workspace_path, venv_python))
+        &resolved,
+    )
 }
 
-/// Run a pip install into the given venv with the supplied trailing arguments
-/// (package specifiers and/or `-r <file>` pairs). See
-/// [`PythonBackend::pip_install`] for how the uv-vs-pip backend and
-/// `cert_validation` are applied.
-///
-/// `cwd` is set as the subprocess's working directory. This matters because
-/// requirements files may contain local relative-path package specs and both
-/// `uv` and `pip` resolve such paths relative to the invoking process's cwd,
-/// not relative to the requirements file's own location. Without pinning `cwd`
-/// explicitly, resolution would depend on whatever directory the user happened
-/// to invoke `cim` from.
-fn run_pip_install(
+fn run_pip_install_with_backend(
+    backend: &ResolvedPythonBackend,
     venv_python: &Path,
     install_args: &[String],
     cwd: &Path,
@@ -1695,12 +1990,7 @@ fn run_pip_install(
         ));
     }
 
-    let status = PythonBackend::resolve(None, Some(cwd))?.pip_install(
-        venv_python,
-        install_args,
-        cwd,
-        &mode,
-    )?;
+    let status = backend.pip_install(venv_python, install_args, cwd, &mode)?;
 
     if !status.success() {
         return Err(format!(
@@ -1713,77 +2003,22 @@ fn run_pip_install(
     Ok(())
 }
 
-/// Helper function to install pip packages
-pub(crate) fn install_pip_packages(
-    packages: &[String],
-    workspace_path_override: Option<&Path>,
-    direnv_cfg: Option<&config::DirenvConfig>,
-    cert_validation: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if packages.is_empty() {
-        messages::info("No Python packages to install");
-        return Ok(());
-    }
-
-    let (workspace_path, venv_python) = resolve_venv_python(workspace_path_override, direnv_cfg)?;
-    messages::verbose(&format!(
-        "Using virtual environment python: {}",
-        venv_python.display()
-    ));
-
-    run_pip_install(&venv_python, packages, &workspace_path, cert_validation)?;
-
-    messages::verbose("Successfully installed Python packages in virtual environment");
-    Ok(())
-}
-
-/// Build the trailing `-r <abs-path>` arguments for a list of requirements
-/// files, resolving each path relative to the workspace root. Returns an error
-/// if any file is missing.
-fn build_requirements_args(
-    requirements: &[String],
+fn validate_requirement_graph_plan(
     workspace_path: &Path,
-) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    let mut install_args: Vec<String> = Vec::with_capacity(requirements.len() * 2);
-    for req in requirements {
-        let req_path = workspace_path.join(req);
-        if !req_path.exists() {
-            return Err(format!(
-                "Could not finish setting up Python packages: requirements file not found: {}",
-                req_path.display()
-            )
-            .into());
-        }
-        install_args.push("-r".to_string());
-        install_args.push(req_path.to_string_lossy().into_owned());
-    }
-    Ok(install_args)
-}
-
-/// Install packages listed in one or more `requirements.txt` files into the
-/// workspace virtual environment. Paths are resolved relative to the workspace
-/// root. Missing files are reported as errors.
-pub(crate) fn install_pip_requirements(
     requirements: &[String],
-    workspace_path: &Path,
-    direnv_cfg: Option<&config::DirenvConfig>,
-    cert_validation: Option<&str>,
+    plan: &PythonEnvironmentPlan,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if requirements.is_empty() {
-        return Ok(());
+    let mut current_plan = DependencyPlan::default();
+    fingerprint_requirement_graph(workspace_path, requirements, &mut current_plan)?;
+    let planned_fingerprint = plan.dependencies().fingerprint();
+    let current_fingerprint = current_plan.fingerprint();
+    if current_fingerprint != planned_fingerprint {
+        return Err(format!(
+            "Python requirement graph fingerprint changed from {} to {}",
+            planned_fingerprint, current_fingerprint
+        )
+        .into());
     }
-
-    let (_, venv_python) = resolve_venv_python(Some(workspace_path), direnv_cfg)?;
-    let install_args = build_requirements_args(requirements, workspace_path)?;
-
-    messages::verbose(&format!(
-        "Using virtual environment python: {}",
-        venv_python.display()
-    ));
-
-    run_pip_install(&venv_python, &install_args, workspace_path, cert_validation)?;
-
-    messages::verbose("Successfully installed Python requirements in virtual environment");
     Ok(())
 }
 
@@ -1801,61 +2036,67 @@ pub(crate) fn install_git_python_deps(
     requirements: &[String],
     force: bool,
     python_version: Option<&str>,
+    python_backend: config::PythonBackend,
+    cert_validation: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    install_git_python_deps_with_backend(
+        workspace_path,
+        git_name,
+        requirements,
+        force,
+        python_version,
+        python_backend,
+        cert_validation,
+    )
+}
+
+fn install_git_python_deps_with_backend(
+    workspace_path: &Path,
+    git_name: &str,
+    requirements: &[String],
+    force: bool,
+    python_version: Option<&str>,
+    python_backend: config::PythonBackend,
     cert_validation: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if requirements.is_empty() {
         return Ok(());
     }
 
-    // Validate requirements files up front before any venv side effects.
-    // Paths are relative to the git's checkout directory.
     let git_checkout = workspace_path.join(git_name);
-    let install_args = build_requirements_args(requirements, &git_checkout)?;
-
+    let mut dependency_plan = DependencyPlan::default();
+    let (requirements_files, _) =
+        fingerprint_requirement_graph(&git_checkout, requirements, &mut dependency_plan)?;
+    let mut install_args = Vec::with_capacity(requirements_files.len() * 2);
+    for requirements_file in requirements_files {
+        install_args.push("-r".to_string());
+        install_args.push(requirements_file.to_string_lossy().into_owned());
+    }
     let venv_path = dsdk_cli::workspace::git_venv_path(workspace_path, git_name);
-    let venv_base = venv_path
-        .parent()
-        .expect("git_venv_path always has a parent")
-        .to_path_buf();
-
-    if venv_path.exists() {
-        if force {
-            messages::verbose(&format!(
-                "Virtual environment for '{}' exists, removing due to --force",
-                git_name
-            ));
-            std::fs::remove_dir_all(&venv_path)?;
-        } else {
-            if venv_exists(&venv_path) && existing_venv_matches_request(&venv_path, python_version)?
-            {
-                messages::verbose(&format!(
-                    "Virtual environment for '{}' already exists at {}, reusing (use --force to reinstall)",
-                    git_name,
-                    venv_path.display()
-                ));
-            } else {
-                messages::info(&format!(
-                    "Virtual environment for '{}' exists but is missing/broken, recreating",
-                    git_name
-                ));
-                std::fs::remove_dir_all(&venv_path)?;
-            }
-        }
-    }
-
-    std::fs::create_dir_all(&venv_base)?;
-
-    if !venv_exists(&venv_path) {
-        run_python_venv_creation(&venv_path, python_version, Some(workspace_path))?;
-    }
-
-    let venv_python = get_venv_python_path(&venv_path);
+    let selected_profiles = vec![format!("repository:{}", git_name)];
+    let (backend, plan) = build_python_environment_plan(
+        PythonEnvironmentScope::Repository,
+        venv_path.clone(),
+        python_version,
+        python_backend,
+        &selected_profiles,
+        dependency_plan,
+        Some(workspace_path),
+    )?;
     messages::verbose(&format!(
         "Installing Python requirements for '{}' into {}",
         git_name,
         venv_path.display()
     ));
-    run_pip_install(&venv_python, &install_args, workspace_path, cert_validation)?;
+    update_direct_environment(
+        &backend,
+        &plan,
+        &install_args,
+        workspace_path,
+        cert_validation,
+        force,
+        || validate_requirement_graph_plan(&git_checkout, requirements, &plan),
+    )?;
 
     messages::verbose(&format!(
         "Successfully installed Python requirements for '{}'",
@@ -1917,200 +2158,1209 @@ pub(crate) struct PipInstallOptions<'a> {
     pub(crate) mirror_path: &'a Path,
     pub(crate) direnv_cfg: Option<&'a config::DirenvConfig>,
     pub(crate) python_version: Option<&'a str>,
+    pub(crate) python_backend: config::PythonBackend,
     pub(crate) cert_validation: Option<&'a str>,
 }
 
-/// Install Python packages from python-dependencies.yml file
+/// Fully validated Python dependency inputs for a workspace installation.
+#[derive(Debug)]
+struct ResolvedWorkspaceDependencies {
+    dependency_plan: DependencyPlan,
+    selected_profile_labels: Vec<String>,
+    source_labels: Vec<String>,
+    packages: Vec<String>,
+    requirements_files: Vec<PathBuf>,
+    has_editable_local_sources: bool,
+    resolution: WorkspaceDependencyResolution,
+}
+
+#[derive(Debug)]
+enum WorkspaceDependencyResolution {
+    Immutable,
+    Files {
+        paths: Vec<PathBuf>,
+        profile_policy: DependencyProfilePolicy,
+    },
+}
+
+impl ResolvedWorkspaceDependencies {
+    fn empty() -> Self {
+        Self {
+            dependency_plan: DependencyPlan::default(),
+            selected_profile_labels: Vec::new(),
+            source_labels: Vec::new(),
+            packages: Vec::new(),
+            requirements_files: Vec::new(),
+            has_editable_local_sources: false,
+            resolution: WorkspaceDependencyResolution::Immutable,
+        }
+    }
+
+    fn is_shareable(&self) -> bool {
+        !self.has_editable_local_sources
+    }
+
+    fn reject_unshareable_symlink(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.is_shareable() {
+            return Ok(());
+        }
+
+        Err(
+            "Python dependencies include editable local sources, which cannot be shared \
+             between workspaces. Run `cim install pip --force` without `--symlink` to use a \
+             direct workspace environment."
+                .into(),
+        )
+    }
+
+    fn validate_environment_plan(
+        &self,
+        workspace_path: &Path,
+        plan: &PythonEnvironmentPlan,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        match &self.resolution {
+            WorkspaceDependencyResolution::Immutable => {
+                self.validate_environment_plan_against_current(plan)
+            }
+            WorkspaceDependencyResolution::Files {
+                paths,
+                profile_policy,
+            } => resolve_workspace_dependencies_with_policy(
+                workspace_path,
+                paths,
+                profile_policy.clone(),
+            )?
+            .validate_environment_plan_against_current(plan),
+        }
+    }
+
+    fn validate_environment_plan_against_current(
+        &self,
+        plan: &PythonEnvironmentPlan,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let planned_fingerprint = plan.dependencies().fingerprint();
+        let current_fingerprint = self.dependency_plan.fingerprint();
+        if current_fingerprint != planned_fingerprint {
+            return Err(format!(
+                "Python dependency fingerprint changed from {} to {}",
+                planned_fingerprint, current_fingerprint
+            )
+            .into());
+        }
+        if self.selected_profile_labels != plan.selected_profiles() {
+            return Err(format!(
+                "Python dependency profiles changed from [{}] to [{}]",
+                plan.selected_profiles().join(", "),
+                self.selected_profile_labels.join(", ")
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// Install Python packages from one python-dependencies.yml file.
 pub(crate) fn install_python_packages_from_file(
     python_deps_path: &Path,
     workspace_path: &Path,
     opts: &PipInstallOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let python_deps = match config::load_python_dependencies(python_deps_path) {
-        Ok(deps) => deps,
-        Err(e) => {
-            return Err(format!("Could not load {}: {}", python_deps_path.display(), e).into());
-        }
-    };
-
-    let profile_names = resolve_profile_names(&python_deps, opts.profile_override);
-    validate_profiles(&python_deps, &profile_names)?;
-
-    create_workspace_venv(
+    let resolved = resolve_workspace_dependencies(
         workspace_path,
-        opts.mirror_path,
-        opts.direnv_cfg,
-        opts.python_version,
-        opts.force,
-        opts.symlink,
+        &[python_deps_path.to_path_buf()],
+        opts.profile_override,
     )?;
-    announce_profiles_in_use(&profile_names);
-
-    let (packages, requirements) = collect_profile_packages(&python_deps, &profile_names);
-
-    install_collected_python_deps(
-        &packages,
-        &requirements,
-        &profile_names,
-        workspace_path,
-        opts.direnv_cfg,
-        opts.cert_validation,
-    )
+    install_resolved_workspace_dependencies(workspace_path, opts, &resolved)
 }
 
 /// Determine which profiles to use: command-line override or the config's
 /// own default. Supports comma-separated overrides like "dev,docs".
-fn resolve_profile_names<'a>(
-    python_deps: &'a config::PythonDependencies,
-    profile_override: Option<&'a str>,
-) -> Vec<&'a str> {
-    if let Some(override_str) = profile_override {
-        override_str.split(',').map(|s| s.trim()).collect()
-    } else {
-        vec![python_deps.default.as_str()]
+#[derive(Debug, Clone)]
+enum DependencyProfilePolicy {
+    Standard(Option<String>),
+    DocsPreferred,
+}
+
+fn resolve_profile_names(
+    python_deps: &config::PythonDependencies,
+    policy: &DependencyProfilePolicy,
+) -> Vec<String> {
+    match policy {
+        DependencyProfilePolicy::Standard(Some(override_str)) => override_str
+            .split(',')
+            .map(|profile| profile.trim().to_string())
+            .collect(),
+        DependencyProfilePolicy::Standard(None) => vec![python_deps.default.clone()],
+        DependencyProfilePolicy::DocsPreferred => {
+            vec![if python_deps.profiles.contains_key("docs") {
+                "docs".to_string()
+            } else {
+                python_deps.default.clone()
+            }]
+        }
     }
 }
 
-/// Validate profiles before doing any side effects.
-fn validate_profiles(
+/// Return every missing profile so callers can report all invalid selections
+/// across a workspace's dependency files at once.
+fn missing_profiles(
     python_deps: &config::PythonDependencies,
-    profile_names: &[&str],
-) -> Result<(), Box<dyn std::error::Error>> {
-    let invalid_profiles: Vec<&str> = profile_names
+    profile_names: &[String],
+) -> Vec<String> {
+    profile_names
         .iter()
-        .filter(|name| !python_deps.profiles.contains_key(**name))
-        .copied()
-        .collect();
-
-    if invalid_profiles.is_empty() {
-        return Ok(());
-    }
-
-    Err(format!(
-        "Profile(s) not found in python-dependencies.yml: {}. Available profiles: {}",
-        invalid_profiles.join(", "),
-        python_deps
-            .profiles
-            .keys()
-            .map(|k| k.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-    .into())
+        .filter(|name| !python_deps.profiles.contains_key(name.as_str()))
+        .cloned()
+        .collect()
 }
 
-/// Create (or reuse) the workspace's virtual environment, honoring a
-/// custom `direnv.venv_path` if the manifest sets one.
-fn create_workspace_venv(
+fn dependency_source_label(workspace_path: &Path, dependency_path: &Path) -> String {
+    if let Ok(relative) = dependency_path.strip_prefix(workspace_path) {
+        return relative.to_string_lossy().replace('\\', "/");
+    }
+    dependency_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<python-dependency-source>".to_string())
+}
+
+fn selected_profiles_label(source: &str, profile_names: &[String]) -> String {
+    format!("{} from {}", profile_names.join(","), source)
+}
+
+fn push_error(errors: &mut Vec<String>, source: &str, error: impl std::fmt::Display) {
+    errors.push(format!("{}: {}", source, error));
+}
+
+/// Load, select, and validate all workspace Python dependency inputs without
+/// touching the virtual environment. Every requirement-file node in the local
+/// include graph is fingerprinted before this function returns.
+fn resolve_workspace_dependencies(
     workspace_path: &Path,
-    mirror_path: &Path,
-    direnv_cfg: Option<&config::DirenvConfig>,
-    python_version: Option<&str>,
-    force: bool,
-    symlink: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut venv_manager =
-        VenvManager::new(workspace_path.to_path_buf(), mirror_path.to_path_buf());
-    if let Some(cfg) = direnv_cfg {
-        venv_manager = venv_manager.with_venv_dir_name(cfg.venv_path_or_default().to_string());
-    }
-    venv_manager = venv_manager.with_python_version(python_version);
-
-    venv_manager
-        .create_venv(force, symlink)
-        .map_err(|e| format!("Error creating virtual environment: {}", e).into())
+    python_deps_files: &[PathBuf],
+    profile_override: Option<&str>,
+) -> Result<ResolvedWorkspaceDependencies, Box<dyn std::error::Error>> {
+    resolve_workspace_dependencies_with_policy(
+        workspace_path,
+        python_deps_files,
+        DependencyProfilePolicy::Standard(profile_override.map(str::to_owned)),
+    )
 }
 
-fn announce_profiles_in_use(profile_names: &[&str]) {
-    if profile_names.len() == 1 {
-        messages::verbose(&format!("Using Python profile: {}", profile_names[0]));
-    } else {
-        messages::verbose(&format!(
-            "Using Python profiles: {}",
-            profile_names.join(", ")
-        ));
-    }
+fn resolve_workspace_docs_dependencies(
+    workspace_path: &Path,
+    python_deps_files: &[PathBuf],
+) -> Result<ResolvedWorkspaceDependencies, Box<dyn std::error::Error>> {
+    resolve_workspace_dependencies_with_policy(
+        workspace_path,
+        python_deps_files,
+        DependencyProfilePolicy::DocsPreferred,
+    )
 }
 
-/// Collect the unique packages and requirements files across all given
-/// profiles, logging what each profile contributes.
-fn collect_profile_packages(
-    python_deps: &config::PythonDependencies,
-    profile_names: &[&str],
-) -> (Vec<String>, Vec<String>) {
-    use std::collections::HashSet;
-    let mut all_packages = HashSet::new();
-    let mut requirements: Vec<String> = Vec::new();
+fn resolve_workspace_dependencies_with_policy(
+    workspace_path: &Path,
+    python_deps_files: &[PathBuf],
+    profile_policy: DependencyProfilePolicy,
+) -> Result<ResolvedWorkspaceDependencies, Box<dyn std::error::Error>> {
+    let mut loaded = Vec::with_capacity(python_deps_files.len());
+    let mut resolution_errors = Vec::new();
 
-    for profile_name in profile_names {
-        if let Some(profile) = python_deps.profiles.get(*profile_name) {
-            for package in &profile.packages {
-                all_packages.insert(package.clone());
-            }
-            if let Some(reqs) = &profile.requirements {
-                for req in reqs {
-                    if !requirements.contains(req) {
-                        requirements.push(req.clone());
-                    }
+    for path in python_deps_files {
+        let source = dependency_source_label(workspace_path, path);
+        match config::load_python_dependencies(path) {
+            Ok(dependencies) => loaded.push((source, dependencies)),
+            Err(error) => push_error(&mut resolution_errors, &source, error),
+        }
+    }
+
+    let mut packages = Vec::new();
+    let mut requirements = Vec::new();
+    let mut selected_profile_labels = Vec::new();
+    let mut source_labels = Vec::new();
+
+    for (source, python_deps) in &loaded {
+        let profile_names = resolve_profile_names(python_deps, &profile_policy);
+        let unavailable = missing_profiles(python_deps, &profile_names);
+        if !unavailable.is_empty() {
+            let mut available: Vec<_> = python_deps.profiles.keys().cloned().collect();
+            available.sort();
+            resolution_errors.push(format!(
+                "{}: profile(s) not found: {}; available profiles: {}",
+                source,
+                unavailable.join(", "),
+                available.join(", ")
+            ));
+            continue;
+        }
+
+        source_labels.push(source.clone());
+        selected_profile_labels.push(selected_profiles_label(source, &profile_names));
+        for profile_name in &profile_names {
+            if let Some(profile) = python_deps.profiles.get(profile_name) {
+                packages.extend(
+                    profile
+                        .packages
+                        .iter()
+                        .map(|package| package.trim().to_string())
+                        .filter(|package| !package.is_empty()),
+                );
+                if let Some(profile_requirements) = &profile.requirements {
+                    requirements.extend(profile_requirements.iter().cloned());
                 }
             }
-            messages::verbose(&format!(
-                "Profile '{}' adds {} package(s) and {} requirements file(s)",
-                profile_name,
-                profile.packages.len(),
-                profile.requirements.as_ref().map_or(0, |r| r.len()),
-            ));
         }
     }
 
-    let mut packages: Vec<String> = all_packages.into_iter().collect();
+    if !resolution_errors.is_empty() {
+        return Err(format!(
+            "Could not resolve workspace Python dependencies:\n- {}",
+            resolution_errors.join("\n- ")
+        )
+        .into());
+    }
+
     packages.sort();
-    (packages, requirements)
+    packages.dedup();
+    selected_profile_labels.sort();
+    selected_profile_labels.dedup();
+    source_labels.sort();
+    source_labels.dedup();
+
+    let mut dependency_plan = DependencyPlan::from_packages(packages.iter().cloned());
+    let (requirements_files, mut has_editable_local_sources) =
+        fingerprint_requirement_graph(workspace_path, &requirements, &mut dependency_plan)?;
+    fingerprint_inline_package_sources(
+        workspace_path,
+        &packages,
+        &mut dependency_plan,
+        &mut has_editable_local_sources,
+    )?;
+
+    Ok(ResolvedWorkspaceDependencies {
+        dependency_plan,
+        selected_profile_labels,
+        source_labels,
+        packages,
+        requirements_files,
+        has_editable_local_sources,
+        resolution: WorkspaceDependencyResolution::Files {
+            paths: python_deps_files.to_vec(),
+            profile_policy,
+        },
+    })
 }
 
-/// Install the packages/requirements collected from the active profile(s),
-/// reporting when there's nothing to do instead of running pip at all.
-fn install_collected_python_deps(
-    packages: &[String],
-    requirements: &[String],
-    profile_names: &[&str],
+fn fingerprint_inline_package_sources(
     workspace_path: &Path,
-    direnv_cfg: Option<&config::DirenvConfig>,
-    cert_validation: Option<&str>,
+    packages: &[String],
+    dependency_plan: &mut DependencyPlan,
+    has_editable_local_sources: &mut bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if packages.is_empty() && requirements.is_empty() {
-        if profile_names.len() == 1 {
-            messages::info(&format!(
-                "Profile '{}' has no packages to install",
-                profile_names[0]
-            ));
-        } else {
-            messages::info(&format!(
-                "Profiles '{}' have no packages to install",
-                profile_names.join(", ")
-            ));
+    for (index, package) in packages.iter().enumerate() {
+        let line = index + 1;
+        let tokens = tokenize_requirement_line(package)
+            .map_err(|error| format!("inline package {}: {}", line, error))?;
+        let mut errors = Vec::new();
+        let local_sources = parse_local_distribution_references(line, &tokens, &mut errors);
+        if !errors.is_empty() {
+            return Err(format!(
+                "Invalid inline Python package input:\n- {}",
+                errors.join("\n- ")
+            )
+            .into());
         }
-        return Ok(());
+        for local_source in local_sources {
+            let Some(candidate) =
+                resolve_local_distribution_reference(workspace_path, &local_source)
+                    .map_err(|error| format!("inline package {}: {}", line, error))?
+            else {
+                continue;
+            };
+            let canonical = std::fs::canonicalize(&candidate).map_err(|error| {
+                format!(
+                    "inline package {} local source is not readable at {}: {}",
+                    line,
+                    candidate.display(),
+                    error
+                )
+            })?;
+            let fingerprint = fingerprint_local_distribution(&canonical)?;
+            dependency_plan.push(NormalizedRequirement::package(format!(
+                "cim-local-source:{}:{}",
+                if local_source.editable {
+                    "editable"
+                } else {
+                    "fixed"
+                },
+                fingerprint
+            )));
+            *has_editable_local_sources |= local_source.editable;
+        }
+    }
+    Ok(())
+}
+
+fn fingerprint_requirement_graph(
+    workspace_path: &Path,
+    requirements: &[String],
+    dependency_plan: &mut DependencyPlan,
+) -> Result<(Vec<PathBuf>, bool), Box<dyn std::error::Error>> {
+    let canonical_workspace = std::fs::canonicalize(workspace_path).unwrap_or_else(|_| {
+        if workspace_path.is_absolute() {
+            workspace_path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|current| current.join(workspace_path))
+                .unwrap_or_else(|_| workspace_path.to_path_buf())
+        }
+    });
+    let mut roots = std::collections::BTreeMap::new();
+    let mut errors = Vec::new();
+
+    for requirement in requirements {
+        let reference = requirement.trim();
+        let candidate = match resolve_requirement_reference(workspace_path, reference, None) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let label = requirement_path_label(&canonical_workspace, &candidate);
+        match std::fs::canonicalize(&candidate) {
+            Ok(path) => {
+                roots.insert(requirement_path_label(&canonical_workspace, &path), path);
+            }
+            Err(_) => errors.push(format!(
+                "requirements file not found or unreadable: {}",
+                label
+            )),
+        }
     }
 
-    if !packages.is_empty() {
-        messages::status(&format!(
-            "Installing {} unique package(s) from {} profile(s)",
-            packages.len(),
-            profile_names.len()
+    let mut visited = std::collections::HashSet::new();
+    let mut has_editable_local_sources = false;
+    for requirement in roots.values() {
+        fingerprint_requirement_file(
+            requirement,
+            &canonical_workspace,
+            dependency_plan,
+            &mut visited,
+            &mut errors,
+            &mut has_editable_local_sources,
+        );
+    }
+
+    if !errors.is_empty() {
+        errors.sort();
+        errors.dedup();
+        return Err(format!(
+            "Invalid Python requirements input:\n- {}",
+            errors.join("\n- ")
+        )
+        .into());
+    }
+
+    Ok((roots.into_values().collect(), has_editable_local_sources))
+}
+
+fn fingerprint_requirement_file(
+    requirement_path: &Path,
+    workspace_path: &Path,
+    dependency_plan: &mut DependencyPlan,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    errors: &mut Vec<String>,
+    has_editable_local_sources: &mut bool,
+) {
+    if !visited.insert(requirement_path.to_path_buf()) {
+        return;
+    }
+
+    let label = requirement_path_label(workspace_path, requirement_path);
+    let content = match std::fs::read(requirement_path) {
+        Ok(content) => content,
+        Err(_) => {
+            errors.push(format!(
+                "requirements file not found or unreadable: {}",
+                label
+            ));
+            return;
+        }
+    };
+
+    dependency_plan.push(NormalizedRequirement::requirements_file(
+        &label,
+        sha256_hex(&content),
+    ));
+
+    let content = match std::str::from_utf8(&content) {
+        Ok(content) => content,
+        Err(_) => {
+            errors.push(format!("requirements file is not valid UTF-8: {}", label));
+            return;
+        }
+    };
+    let (references, local_sources, parse_errors) =
+        parse_requirement_references(content.strip_prefix('\u{feff}').unwrap_or(content));
+    errors.extend(
+        parse_errors
+            .into_iter()
+            .map(|error| format!("{}: {}", label, error)),
+    );
+
+    let requirement_base = requirement_path.parent().unwrap_or(Path::new("."));
+    for local_source in local_sources {
+        let candidate = match resolve_local_distribution_reference(workspace_path, &local_source) {
+            Ok(Some(candidate)) => candidate,
+            Ok(None) => continue,
+            Err(error) => {
+                errors.push(format!("{}: {}", label, error));
+                continue;
+            }
+        };
+        match fingerprint_local_distribution(&candidate) {
+            Ok(fingerprint) => {
+                dependency_plan.push(NormalizedRequirement::package(format!(
+                    "__cim_local_distribution_sha256__={fingerprint}"
+                )));
+                *has_editable_local_sources |= local_source.editable;
+            }
+            Err(error) => errors.push(format!(
+                "{}:{}: local distribution not found or unreadable: {} ({})",
+                label,
+                local_source.line,
+                candidate.display(),
+                error
+            )),
+        }
+    }
+
+    for reference in references {
+        if reference.path.contains("://") {
+            continue;
+        }
+        let candidate = match resolve_requirement_reference(
+            requirement_base,
+            &reference.path,
+            Some(reference.line),
+        ) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                errors.push(format!("{}: {}", label, error));
+                continue;
+            }
+        };
+        let referenced_label = requirement_path_label(workspace_path, &candidate);
+        let canonical = match std::fs::canonicalize(&candidate) {
+            Ok(path) => path,
+            Err(_) => {
+                errors.push(format!(
+                    "{}:{}: referenced requirements file not found or unreadable: {}",
+                    label, reference.line, referenced_label
+                ));
+                continue;
+            }
+        };
+        fingerprint_requirement_file(
+            &canonical,
+            workspace_path,
+            dependency_plan,
+            visited,
+            errors,
+            has_editable_local_sources,
+        );
+    }
+}
+
+fn resolve_requirement_reference(
+    base: &Path,
+    reference: &str,
+    line: Option<usize>,
+) -> Result<PathBuf, String> {
+    let reference = reference.trim();
+    let location = line
+        .map(|line| format!(" at line {}", line))
+        .unwrap_or_default();
+    if reference.is_empty() {
+        return Err(format!(
+            "local requirement reference{} has an empty path",
+            location
         ));
-        install_pip_packages(packages, Some(workspace_path), direnv_cfg, cert_validation)?;
     }
-
-    if !requirements.is_empty() {
-        messages::status(&format!(
-            "Installing {} requirements file(s) from {} profile(s)",
-            requirements.len(),
-            profile_names.len()
+    if reference.contains("${") {
+        return Err(format!(
+            "unresolved requirement reference{} is not supported",
+            location
         ));
-        install_pip_requirements(requirements, workspace_path, direnv_cfg, cert_validation)?;
     }
 
+    let path = Path::new(reference);
+    Ok(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    })
+}
+
+fn requirement_path_label(workspace_path: &Path, requirement_path: &Path) -> String {
+    if let Ok(relative) = requirement_path.strip_prefix(workspace_path) {
+        return relative.to_string_lossy().replace('\\', "/");
+    }
+
+    let identity = sha256_hex(requirement_path.to_string_lossy().as_bytes());
+    format!("__external__/{}", identity)
+}
+
+fn resolve_local_distribution_reference(
+    base: &Path,
+    reference: &LocalDistributionReference,
+) -> Result<Option<PathBuf>, String> {
+    let value = reference.path.trim();
+    if value.is_empty() {
+        return Err(format!(
+            "line {}: local distribution reference has an empty path",
+            reference.line
+        ));
+    }
+
+    let lower = value.to_ascii_lowercase();
+    if ["git+file://", "hg+file://", "svn+file://", "bzr+file://"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return Err(format!(
+            "line {}: local VCS requirements cannot be safely fingerprinted",
+            reference.line
+        ));
+    }
+
+    if value
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        return file_url_path(&value[7..]).map(Some).map_err(|error| {
+            format!(
+                "line {}: invalid local distribution URL {} ({})",
+                reference.line, value, error
+            )
+        });
+    }
+    if has_remote_scheme(value) {
+        return Ok(None);
+    }
+
+    let raw_path = Path::new(value);
+    let explicitly_local = reference.editable
+        || reference.direct_reference
+        || raw_path.is_absolute()
+        || value == "."
+        || value == ".."
+        || value.starts_with("./")
+        || value.starts_with("../")
+        || value.contains('/')
+        || value.contains('\\')
+        || looks_like_distribution_archive(value);
+    let path_value = if explicitly_local {
+        strip_path_extras(value)
+    } else {
+        value
+    };
+    let path = Path::new(path_value);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+
+    if explicitly_local || std::fs::symlink_metadata(&candidate).is_ok() {
+        Ok(Some(candidate))
+    } else {
+        Ok(None)
+    }
+}
+
+fn strip_path_extras(value: &str) -> &str {
+    value
+        .find('[')
+        .filter(|index| value.ends_with(']') && *index > 0)
+        .map(|index| &value[..index])
+        .unwrap_or(value)
+}
+
+fn looks_like_distribution_archive(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    [
+        ".whl", ".zip", ".tar", ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz",
+    ]
+    .iter()
+    .any(|suffix| value.ends_with(suffix))
+}
+
+fn has_remote_scheme(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    if let Some(separator) = value.find(':') {
+        let scheme = &value[..separator];
+        let valid_scheme = !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+        let drive_path =
+            separator == 1 && matches!(value.as_bytes().get(2), Some(b'/') | Some(b'\\'));
+        if valid_scheme && !drive_path {
+            return true;
+        }
+    }
+    ["git+", "hg+", "svn+", "bzr+"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+fn file_url_path(encoded_path: &str) -> Result<PathBuf, String> {
+    let encoded_path = encoded_path
+        .split(['#', '?'])
+        .next()
+        .unwrap_or(encoded_path);
+    let decoded = percent_decode_file_url(encoded_path)?;
+    #[cfg(windows)]
+    {
+        let local_path = if let Some(path) = decoded.strip_prefix("localhost/") {
+            format!("/{}", path)
+        } else if decoded.starts_with('/') {
+            decoded
+        } else {
+            return Ok(PathBuf::from(format!("\\\\{}", decoded.replace('/', "\\"))));
+        };
+        let local_path = if local_path.len() >= 3
+            && local_path.starts_with('/')
+            && local_path.as_bytes()[2] == b':'
+            && local_path.as_bytes()[1].is_ascii_alphabetic()
+        {
+            local_path[1..].to_string()
+        } else {
+            local_path
+        };
+        return Ok(PathBuf::from(local_path));
+    }
+
+    #[cfg(not(windows))]
+    {
+        if decoded.starts_with('/') {
+            Ok(PathBuf::from(decoded))
+        } else if let Some(path) = decoded.strip_prefix("localhost/") {
+            Ok(PathBuf::from(format!("/{}", path)))
+        } else {
+            Err("file:// URL must identify a local absolute path".to_string())
+        }
+    }
+}
+
+fn percent_decode_file_url(encoded: &str) -> Result<String, String> {
+    let input = encoded.as_bytes();
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut index = 0;
+    while index < input.len() {
+        if input[index] == b'%' {
+            let hex = input
+                .get(index + 1..index + 3)
+                .ok_or_else(|| "incomplete percent escape".to_string())?;
+            let value = (decode_hex_byte(hex[0])? << 4) | decode_hex_byte(hex[1])?;
+            decoded.push(value);
+            index += 3;
+        } else {
+            decoded.push(input[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| "percent-decoded path is not valid UTF-8".to_string())
+}
+
+fn decode_hex_byte(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err("invalid percent escape".to_string()),
+    }
+}
+
+fn fingerprint_local_distribution(path: &Path) -> io::Result<String> {
+    fingerprint_local_distribution_entry(path, &mut std::collections::HashSet::new())
+}
+
+fn fingerprint_local_distribution_entry(
+    path: &Path,
+    active_directories: &mut std::collections::HashSet<PathBuf>,
+) -> io::Result<String> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        let target = std::fs::read_link(path)?;
+        let resolved_target = std::fs::canonicalize(path)?;
+        let target_fingerprint =
+            fingerprint_local_distribution_entry(&resolved_target, active_directories)?;
+        return Ok(framed_fingerprint(&[
+            b"symlink",
+            &os_str_bytes(target.as_os_str()),
+            target_fingerprint.as_bytes(),
+        ]));
+    }
+    if metadata.is_file() {
+        return Ok(framed_fingerprint(&[b"file", &std::fs::read(path)?]));
+    }
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported local distribution file type",
+        ));
+    }
+
+    let canonical_directory = std::fs::canonicalize(path)?;
+    if !active_directories.insert(canonical_directory.clone()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "local distribution directory contains a symlink cycle",
+        ));
+    }
+    let mut entries = std::fs::read_dir(path)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by(|left, right| {
+        os_str_bytes(&left.file_name()).cmp(&os_str_bytes(&right.file_name()))
+    });
+    let mut directory = Vec::new();
+    directory.extend_from_slice(b"directory");
+    for entry in entries {
+        if should_ignore_local_distribution_entry(&entry.file_name()) {
+            continue;
+        }
+        let child_fingerprint =
+            fingerprint_local_distribution_entry(&entry.path(), active_directories)?;
+        append_framed_hash_input(&mut directory, &os_str_bytes(&entry.file_name()));
+        append_framed_hash_input(&mut directory, child_fingerprint.as_bytes());
+    }
+    active_directories.remove(&canonical_directory);
+    Ok(sha256_hex(directory))
+}
+
+fn should_ignore_local_distribution_entry(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        ".git"
+            | ".hg"
+            | ".svn"
+            | ".tox"
+            | ".nox"
+            | ".venv"
+            | ".mypy_cache"
+            | ".pytest_cache"
+            | "__pycache__"
+            | "build"
+            | "dist"
+            | ".cim"
+    ) || name.contains(".cim-backup-")
+        || name.contains(".cim-staging-")
+        || name.contains(".cim-link-staging-")
+        || name.ends_with(".egg-info")
+        || name.ends_with(".dist-info")
+        || name.ends_with(".pyc")
+        || name.ends_with(".pyo")
+}
+
+fn framed_fingerprint(parts: &[&[u8]]) -> String {
+    let mut framed = Vec::new();
+    for part in parts {
+        append_framed_hash_input(&mut framed, part);
+    }
+    sha256_hex(framed)
+}
+
+fn append_framed_hash_input(output: &mut Vec<u8>, input: &[u8]) {
+    output.extend_from_slice(&(input.len() as u64).to_le_bytes());
+    output.extend_from_slice(input);
+}
+
+fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        value.as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        value.to_string_lossy().as_bytes().to_vec()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RequirementReference {
+    path: String,
+    line: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LocalDistributionReference {
+    path: String,
+    line: usize,
+    editable: bool,
+    direct_reference: bool,
+}
+
+fn parse_requirement_references(
+    content: &str,
+) -> (
+    Vec<RequirementReference>,
+    Vec<LocalDistributionReference>,
+    Vec<String>,
+) {
+    let mut references = Vec::new();
+    let mut local_sources = Vec::new();
+    let mut errors = Vec::new();
+    // Pip supports continuations, comments, quotes, and compact `-rfile` /
+    // `--requirement=file` options. Tokenize first so those forms are handled
+    // without ever retaining package-file contents in the resolved plan.
+    for (line_number, line) in logical_requirement_lines(content) {
+        let tokens = match tokenize_requirement_line(&line) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                errors.push(format!("line {}: {}", line_number, error));
+                continue;
+            }
+        };
+        let mut index = 0;
+        while index < tokens.len() {
+            let token = &tokens[index];
+            let reference = if matches!(
+                token.as_str(),
+                "-r" | "--requirement" | "-c" | "--constraint"
+            ) {
+                index += 1;
+                match tokens.get(index) {
+                    Some(path) => Some(path.clone()),
+                    None => {
+                        errors.push(format!(
+                            "line {}: {} is missing a local file path",
+                            line_number, token
+                        ));
+                        None
+                    }
+                }
+            } else if let Some(path) = token
+                .strip_prefix("--requirement=")
+                .or_else(|| token.strip_prefix("--constraint="))
+            {
+                Some(path.to_string())
+            } else if (token.starts_with("-r") || token.starts_with("-c")) && token.len() > 2 {
+                Some(token[2..].trim_start_matches('=').to_string())
+            } else {
+                None
+            };
+
+            if let Some(path) = reference {
+                if path.trim().is_empty() {
+                    errors.push(format!(
+                        "line {}: requirement reference has an empty path",
+                        line_number
+                    ));
+                } else {
+                    references.push(RequirementReference {
+                        path,
+                        line: line_number,
+                    });
+                }
+            }
+            index += 1;
+        }
+        local_sources.extend(parse_local_distribution_references(
+            line_number,
+            &tokens,
+            &mut errors,
+        ));
+    }
+    (references, local_sources, errors)
+}
+
+fn parse_local_distribution_references(
+    line_number: usize,
+    tokens: &[String],
+    errors: &mut Vec<String>,
+) -> Vec<LocalDistributionReference> {
+    for (index, token) in tokens.iter().enumerate() {
+        let find_links_value = if matches!(token.as_str(), "-f" | "--find-links") {
+            match tokens.get(index + 1) {
+                Some(value) => Some(value.clone()),
+                None => {
+                    errors.push(format!(
+                        "line {}: {} is missing a local file path",
+                        line_number, token
+                    ));
+                    return Vec::new();
+                }
+            }
+        } else if let Some(value) = token
+            .strip_prefix("--find-links=")
+            .or_else(|| token.strip_prefix("-f="))
+        {
+            Some(value.to_string())
+        } else if token.starts_with("-f") && !token.starts_with("--") && token.len() > 2 {
+            Some(token[2..].to_string())
+        } else {
+            None
+        };
+        if let Some(path) = find_links_value {
+            return vec![LocalDistributionReference {
+                path,
+                line: line_number,
+                editable: false,
+                direct_reference: true,
+            }];
+        }
+
+        let editable_value = if matches!(token.as_str(), "-e" | "--editable") {
+            match tokens.get(index + 1) {
+                Some(value) => Some(value.clone()),
+                None => {
+                    errors.push(format!(
+                        "line {}: {} is missing a local file path",
+                        line_number, token
+                    ));
+                    return Vec::new();
+                }
+            }
+        } else if let Some(value) = token
+            .strip_prefix("--editable=")
+            .or_else(|| token.strip_prefix("-e="))
+        {
+            Some(value.to_string())
+        } else if token.starts_with("-e") && !token.starts_with("--") && token.len() > 2 {
+            Some(token[2..].to_string())
+        } else {
+            None
+        };
+
+        if let Some(path) = editable_value {
+            if path.trim().is_empty() {
+                errors.push(format!(
+                    "line {}: editable requirement has an empty path",
+                    line_number
+                ));
+                return Vec::new();
+            }
+            return vec![LocalDistributionReference {
+                path,
+                line: line_number,
+                editable: true,
+                direct_reference: false,
+            }];
+        }
+    }
+
+    for (index, token) in tokens.iter().enumerate() {
+        if token == "@" {
+            return tokens.get(index + 1).map_or_else(Vec::new, |path| {
+                vec![LocalDistributionReference {
+                    path: path.clone(),
+                    line: line_number,
+                    editable: false,
+                    direct_reference: true,
+                }]
+            });
+        }
+        if let Some((name, path)) = token.split_once('@') {
+            if !name.is_empty() && !path.is_empty() {
+                return vec![LocalDistributionReference {
+                    path: path.to_string(),
+                    line: line_number,
+                    editable: false,
+                    direct_reference: true,
+                }];
+            }
+        }
+    }
+
+    tokens
+        .first()
+        .filter(|token| !token.starts_with('-'))
+        .map(|path| {
+            vec![LocalDistributionReference {
+                path: path.clone(),
+                line: line_number,
+                editable: false,
+                direct_reference: false,
+            }]
+        })
+        .unwrap_or_default()
+}
+
+fn logical_requirement_lines(content: &str) -> Vec<(usize, String)> {
+    let mut logical = Vec::new();
+    let mut current = String::new();
+    let mut start_line = 1;
+
+    for (index, physical) in content.lines().enumerate() {
+        let line_number = index + 1;
+        if current.is_empty() {
+            start_line = line_number;
+        }
+        let physical = physical.strip_suffix('\r').unwrap_or(physical);
+        let trimmed = physical.trim_end();
+        if trimmed.ends_with('\\') {
+            current.push_str(trimmed.strip_suffix('\\').unwrap_or(trimmed));
+            current.push(' ');
+        } else {
+            current.push_str(physical);
+            logical.push((start_line, std::mem::take(&mut current)));
+        }
+    }
+    if !current.is_empty() {
+        logical.push((start_line, current));
+    }
+    logical
+}
+
+fn tokenize_requirement_line(line: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quote = None;
+
+    while let Some(character) = chars.next() {
+        if let Some(active_quote) = quote {
+            if character == active_quote {
+                quote = None;
+            } else if character == '\\' && active_quote == '"' {
+                match chars.next() {
+                    Some(escaped) => token.push(escaped),
+                    None => return Err("unfinished escape sequence".to_string()),
+                }
+            } else {
+                token.push(character);
+            }
+            continue;
+        }
+
+        match character {
+            '\'' | '"' => quote = Some(character),
+            '\\' => match chars.next() {
+                Some(escaped)
+                    if escaped.is_whitespace() || matches!(escaped, '\\' | '\'' | '"' | '#') =>
+                {
+                    token.push(escaped)
+                }
+                Some(escaped) => {
+                    token.push('\\');
+                    token.push(escaped);
+                }
+                None => return Err("unfinished escape sequence".to_string()),
+            },
+            '#' if token.is_empty() => break,
+            character if character.is_whitespace() => {
+                if !token.is_empty() {
+                    tokens.push(std::mem::take(&mut token));
+                }
+            }
+            _ => token.push(character),
+        }
+    }
+
+    if quote.is_some() {
+        return Err("unterminated quoted value".to_string());
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    Ok(tokens)
+}
+
+fn build_workspace_resolver_args(resolved: &ResolvedWorkspaceDependencies) -> Vec<String> {
+    let mut args = resolved.packages.clone();
+    for requirement in &resolved.requirements_files {
+        args.push("-r".to_string());
+        args.push(requirement.to_string_lossy().into_owned());
+    }
+    args
+}
+
+fn announce_resolved_dependencies(resolved: &ResolvedWorkspaceDependencies) {
+    for source in &resolved.source_labels {
+        messages::verbose(&format!("Loading Python dependencies from {}", source));
+    }
+    for selection in &resolved.selected_profile_labels {
+        messages::verbose(&format!("Using Python profiles: {}", selection));
+    }
+    messages::verbose(&format!(
+        "Resolved Python dependency fingerprint: {}",
+        resolved.dependency_plan.fingerprint()
+    ));
+}
+
+fn install_resolved_workspace_dependencies(
+    workspace_path: &Path,
+    opts: &PipInstallOptions,
+    resolved: &ResolvedWorkspaceDependencies,
+) -> Result<(), Box<dyn std::error::Error>> {
+    announce_resolved_dependencies(resolved);
+    let install_args = build_workspace_resolver_args(resolved);
+    let workspace_venv = resolve_venv_dir(workspace_path, opts.direnv_cfg);
+    let existing_symlink = std::fs::symlink_metadata(&workspace_venv)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    let use_symlink = if opts.force {
+        opts.symlink
+    } else {
+        opts.symlink || existing_symlink
+    };
+    messages::status(&format!(
+        "Installing {} unique package(s) and {} requirements file(s)",
+        resolved.packages.len(),
+        resolved.requirements_files.len()
+    ));
+
+    if use_symlink {
+        resolved.reject_unshareable_symlink()?;
+        let (backend, plan) = mirror_environment_plan(
+            opts.mirror_path,
+            opts.python_version,
+            opts.python_backend,
+            &resolved.selected_profile_labels,
+            resolved.dependency_plan.clone(),
+            Some(workspace_path),
+        )?;
+        let plan = plan.with_profile_override(opts.profile_override.map(str::to_owned));
+        update_symlink_environment(
+            &workspace_venv,
+            &backend,
+            &plan,
+            &install_args,
+            workspace_path,
+            opts.cert_validation,
+            opts.force,
+            || resolved.validate_environment_plan(workspace_path, &plan),
+        )?;
+    } else {
+        let (backend, plan) = build_python_environment_plan(
+            PythonEnvironmentScope::Workspace,
+            workspace_venv,
+            opts.python_version,
+            opts.python_backend,
+            &resolved.selected_profile_labels,
+            resolved.dependency_plan.clone(),
+            Some(workspace_path),
+        )?;
+        let plan = plan.with_profile_override(opts.profile_override.map(str::to_owned));
+        update_direct_environment(
+            &backend,
+            &plan,
+            &install_args,
+            workspace_path,
+            opts.cert_validation,
+            opts.force,
+            || resolved.validate_environment_plan(workspace_path, &plan),
+        )?;
+    }
+    if install_args.is_empty() {
+        messages::info("Selected Python profiles have no packages to install");
+    }
+    messages::verbose("Successfully installed Python dependencies in virtual environment");
     Ok(())
 }
 
@@ -2163,10 +3413,12 @@ pub(crate) fn install_os_deps_from_workspace(
 /// found in the workspace, mirroring `install_os_deps_from_workspace`
 /// above: the primary target's own file plus one per `extends:` ancestor
 /// that contributed one. Each file's own `default:` profile is used unless
-/// `profile_override` is given, in which case it's applied to every file
-/// (falling back to that file's own profiles only if present in it).
+/// `profile_override` is given, in which case every selected profile must
+/// exist in every file.
 ///
-/// Returns `true` if at least one file was found and processed.
+/// Returns `true` if at least one file was found and processed. All files,
+/// profile selections, and requirements-file references are validated before
+/// the workspace venv is created or changed.
 pub(crate) fn install_pip_from_workspace(
     workspace_path: &Path,
     opts: &PipInstallOptions,
@@ -2176,79 +3428,207 @@ pub(crate) fn install_pip_from_workspace(
         return Ok(false);
     }
 
-    for path in &files {
-        messages::verbose(&format!(
-            "Installing Python packages from {}",
-            path.display()
-        ));
-        install_python_packages_from_file(path, workspace_path, opts)?;
+    if files.len() == 1 {
+        install_python_packages_from_file(&files[0], workspace_path, opts)?;
+        return Ok(true);
     }
+
+    let resolved = resolve_workspace_dependencies(workspace_path, &files, opts.profile_override)?;
+    install_resolved_workspace_dependencies(workspace_path, opts, &resolved)?;
     Ok(true)
 }
 
-/// Handle `cim install pip --repair`.
-///
-/// Tries a non-destructive in-place fix first (see [`repair_venv_in_place`])
-/// and only escalates to a full wipe-and-recreate -- which reinstalls only
-/// this workspace's own profile(s), not whatever any other workspace
-/// sharing the mirror previously installed -- as a last resort. The
-/// destructive path is delegated to `install_pip_from_workspace(...,
-/// force = true, symlink = true, ...)`, which already guards mirror venv
-/// (re)creation with [`crate::venv_lock::MirrorLock`] (see
-/// `VenvManager::create_venv_with_symlink`).
+/// Handle `cim install pip --repair` against the same resolved shared
+/// environment used by a normal symlinked install.
 fn handle_pip_repair(
     workspace_path: &Path,
     mirror_path: &Path,
     direnv_cfg: Option<&config::DirenvConfig>,
     python_version: Option<&str>,
+    python_backend: config::PythonBackend,
     cert_validation: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mirror_venv_path = mirror_venv_dir_for_request(mirror_path, python_version);
+    let workspace_link = resolve_venv_dir(workspace_path, direnv_cfg);
 
-    if !mirror_venv_path.exists() {
+    let link_metadata = std::fs::symlink_metadata(&workspace_link).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            format!(
+                "No shared virtual environment is linked at {}. Run `cim install pip --symlink` first.",
+                workspace_link.display()
+            )
+        } else {
+            format!(
+                "Failed to inspect shared virtual environment link {}: {}",
+                workspace_link.display(),
+                error
+            )
+        }
+    })?;
+    if !link_metadata.file_type().is_symlink() {
         return Err(format!(
-            "No shared virtual environment found at {} -- nothing to repair. Run `cim install pip --symlink` first.",
+            "{} is not a shared virtual environment symlink. Run \
+             `cim install pip --symlink` first.",
+            workspace_link.display()
+        )
+        .into());
+    }
+    let existing_target = resolved_symlink_target(&workspace_link)?;
+    if !existing_target.exists() {
+        return Err(format!(
+            "No shared virtual environment found at {} -- nothing to repair. Run \
+             `cim install pip --symlink` first.",
+            existing_target.display()
+        )
+        .into());
+    }
+    let saved_state = read_environment_state(&existing_target)?;
+    let marker_profile =
+        dsdk_cli::workspace::workspace_marker_python_profile_override(workspace_path)?;
+    let profile_override = match marker_profile {
+        Some(profile) if profile.is_empty() => None,
+        Some(profile) => Some(profile),
+        None => saved_state
+            .as_ref()
+            .and_then(|state| state.profile_override())
+            .map(str::to_string),
+    };
+
+    let dependency_files =
+        dsdk_cli::workspace::discover_dependency_files(workspace_path, PYTHON_DEPS_FILE);
+    let resolved = if dependency_files.is_empty() {
+        ResolvedWorkspaceDependencies::empty()
+    } else {
+        resolve_workspace_dependencies(
+            workspace_path,
+            &dependency_files,
+            profile_override.as_deref(),
+        )?
+    };
+    resolved.reject_unshareable_symlink()?;
+    let install_args = build_workspace_resolver_args(&resolved);
+    let (backend, plan) = mirror_environment_plan(
+        mirror_path,
+        python_version,
+        python_backend,
+        &resolved.selected_profile_labels,
+        resolved.dependency_plan.clone(),
+        Some(workspace_path),
+    )?;
+    let plan = plan.with_profile_override(profile_override);
+    let mirror_venv_path = plan.environment_path();
+
+    if existing_target != mirror_venv_path {
+        return Err(format!(
+            "{} points at {}, but the current manifest requires {}. Run \
+             `cim install pip --symlink --force` to switch it explicitly.",
+            workspace_link.display(),
+            existing_target.display(),
             mirror_venv_path.display()
         )
         .into());
     }
 
-    if dsdk_cli::workspace::venv_is_deeply_functional(&mirror_venv_path) {
-        existing_venv_matches_request(&mirror_venv_path, python_version)?;
-        messages::success(&format!(
-            "Shared virtual environment at {} is already healthy.",
-            mirror_venv_path.display()
-        ));
+    match inspect_existing_environment(&plan, true)? {
+        ExistingEnvironmentDisposition::Matching => {
+            messages::success(&format!(
+                "Shared virtual environment at {} is already healthy.",
+                mirror_venv_path.display()
+            ));
+            return Ok(());
+        }
+        ExistingEnvironmentDisposition::LegacyCompatible => {
+            update_symlink_environment(
+                &workspace_link,
+                &backend,
+                &plan,
+                &install_args,
+                workspace_path,
+                cert_validation,
+                false,
+                || resolved.validate_environment_plan(workspace_path, &plan),
+            )?;
+            messages::success(&format!(
+                "Reconciled Python dependencies for shared virtual environment at {}.",
+                mirror_venv_path.display()
+            ));
+            return Ok(());
+        }
+        ExistingEnvironmentDisposition::MissingOrBroken => {}
+    }
+
+    let state_matches_plan = saved_state
+        .as_ref()
+        .is_some_and(|state| plan.matches_state(state));
+    if state_matches_plan
+        && !mirror_venv_path
+            .join(PYTHON_ENVIRONMENT_INVALID_FILE)
+            .exists()
+        && try_in_place_pip_repair_with_plan(mirror_venv_path, &backend, &plan)
+    {
         return Ok(());
     }
 
-    if try_in_place_pip_repair(&mirror_venv_path, python_version, workspace_path) {
-        return Ok(());
-    }
-
-    rebuild_mirror_venv_from_scratch(
+    messages::info(
+        "In-place repair could not restore the interpreter; rebuilding the shared virtual \
+         environment with the resolved dependency plan...",
+    );
+    update_symlink_environment(
+        &workspace_link,
+        &backend,
+        &plan,
+        &install_args,
         workspace_path,
-        mirror_path,
-        &mirror_venv_path,
-        direnv_cfg,
-        python_version,
         cert_validation,
-    )
+        true,
+        || resolved.validate_environment_plan(workspace_path, &plan),
+    )?;
+    messages::success(&format!(
+        "Shared virtual environment at {} rebuilt from scratch.",
+        mirror_venv_path.display()
+    ));
+    Ok(())
 }
 
-/// Attempt `repair_venv_in_place`; reports the outcome and returns whether
-/// the venv is now healthy (so the caller can skip the destructive rebuild).
-fn try_in_place_pip_repair(
+fn resolved_symlink_target(link: &Path) -> io::Result<PathBuf> {
+    let target = std::fs::read_link(link)?;
+    if target.is_absolute() {
+        Ok(target)
+    } else {
+        Ok(link.parent().unwrap_or_else(|| Path::new(".")).join(target))
+    }
+}
+
+fn try_in_place_pip_repair_with_plan(
     mirror_venv_path: &Path,
-    python_version: Option<&str>,
-    workspace_path: &Path,
+    backend: &ResolvedPythonBackend,
+    plan: &PythonEnvironmentPlan,
 ) -> bool {
-    let result = match python_version {
-        Some(_) => {
-            repair_venv_in_place_with_python(mirror_venv_path, python_version, Some(workspace_path))
+    let result = (|| -> Result<bool, Box<dyn std::error::Error>> {
+        let _lock = crate::venv_lock::MirrorLock::acquire(mirror_venv_path)?;
+        let selected_python = backend.interpreter();
+        let python_exe = get_venv_python_path(mirror_venv_path);
+        if python_exe.symlink_metadata().is_ok() {
+            std::fs::remove_file(&python_exe)?;
         }
-        None => repair_venv_in_place(mirror_venv_path),
-    };
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(selected_python, &python_exe)?;
+        #[cfg(windows)]
+        std::fs::copy(selected_python, &python_exe)?;
+
+        if let Some(parent) = selected_python.parent() {
+            rewrite_pyvenv_cfg_home(mirror_venv_path, parent);
+        }
+        let ensurepip = std::process::Command::new(&python_exe)
+            .args(["-m", "ensurepip", "--upgrade"])
+            .output()?;
+        if !ensurepip.status.success() {
+            return Ok(false);
+        }
+        verify_planned_environment(mirror_venv_path, plan)?;
+        write_environment_state(mirror_venv_path, plan)?;
+        Ok(true)
+    })();
+
     match result {
         Ok(true) => {
             messages::success(&format!(
@@ -2271,58 +3651,6 @@ fn try_in_place_pip_repair(
             false
         }
     }
-}
-
-/// Last-resort destructive path for `cim install pip --repair`: reinstall
-/// this workspace's own Python packages into a fresh mirror venv.
-fn rebuild_mirror_venv_from_scratch(
-    workspace_path: &Path,
-    mirror_path: &Path,
-    mirror_venv_path: &Path,
-    direnv_cfg: Option<&config::DirenvConfig>,
-    python_version: Option<&str>,
-    cert_validation: Option<&str>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    messages::info(
-        "Rebuilding the shared virtual environment from scratch. Only this workspace's Python \
-         packages will be reinstalled -- other workspaces using this mirror must re-run their \
-         own `cim install pip` afterward to restore their packages.",
-    );
-
-    let reinstalled_from_workspace = install_pip_from_workspace(
-        workspace_path,
-        &PipInstallOptions {
-            force: true,   // this is the destructive last-resort path
-            symlink: true, // repair only concerns the shared mirror venv
-            profile_override: None,
-            mirror_path,
-            direnv_cfg,
-            python_version,
-            cert_validation,
-        },
-    )?;
-
-    if !reinstalled_from_workspace {
-        // No python-dependencies.yml in this workspace to reinstall from --
-        // still make sure the mirror venv shell itself exists for whoever
-        // installs into it next.
-        let _lock = crate::venv_lock::MirrorLock::acquire(mirror_venv_path)?;
-        if !dsdk_cli::workspace::venv_is_deeply_functional(mirror_venv_path) {
-            if mirror_venv_path.exists() {
-                std::fs::remove_dir_all(mirror_venv_path)?;
-            }
-            if let Some(parent) = mirror_venv_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            run_python_venv_creation(mirror_venv_path, python_version, Some(workspace_path))?;
-        }
-    }
-
-    messages::success(&format!(
-        "Shared virtual environment at {} rebuilt from scratch.",
-        mirror_venv_path.display()
-    ));
-    Ok(())
 }
 
 pub(crate) fn install_prerequisites(
@@ -2671,81 +3999,1342 @@ mod tests {
         assert!(!python_version_matches("3.13.7a2", "3.13").unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_mirror_venv_path_is_version_isolated() {
-        let mirror = PathBuf::from("/tmp/cim-mirror");
+    fn test_explicit_backends_never_fall_back() {
+        use std::os::unix::fs::PermissionsExt;
 
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let python = write_fake_runtime(&workspace_path, "python3.13", "3.13.7");
+        let uv = workspace_path.join("uv");
+        let uv_marker = workspace_path.join("uv-ran");
+        fs::write(
+            &uv,
+            format!("#!/bin/sh\n: > '{}'\nexit 0\n", uv_marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pip = ResolvedPythonBackend::resolve_with(
+            config::PythonBackend::Pip,
+            Some("3.13"),
+            None,
+            Some(&uv),
+            Some(&python),
+        )
+        .unwrap();
+        assert!(matches!(pip, ResolvedPythonBackend::Pip { .. }));
+        assert!(
+            !uv_marker.exists(),
+            "explicit pip policy must not invoke an available uv"
+        );
+
+        let error = ResolvedPythonBackend::resolve_with(
+            config::PythonBackend::Uv,
+            None,
+            None,
+            None,
+            Some(&python),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("backend 'uv' is required"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_auto_preserves_uv_then_pip_selection_order() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let python = write_fake_runtime(&workspace_path, "python3", "3.13.7");
+        let uv = workspace_path.join("uv");
+        fs::write(&uv, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let with_uv = ResolvedPythonBackend::resolve_with(
+            config::PythonBackend::Auto,
+            None,
+            None,
+            Some(&uv),
+            Some(&python),
+        )
+        .unwrap();
+        let without_uv = ResolvedPythonBackend::resolve_with(
+            config::PythonBackend::Auto,
+            None,
+            None,
+            None,
+            Some(&python),
+        )
+        .unwrap();
+
+        assert!(matches!(with_uv, ResolvedPythonBackend::Uv { .. }));
+        assert!(matches!(without_uv, ResolvedPythonBackend::Pip { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_uv_provisions_and_verifies_pinned_interpreter() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let python = write_fake_runtime(&workspace_path, "managed-python", "3.13.7");
+        let marker = workspace_path.join("provisioned");
+        let uv = workspace_path.join("uv");
+        fs::write(
+            &uv,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *"find --no-project --no-config --system"*) exit 1 ;;
+  *"find --no-project --no-config --managed-python"*)
+    test -e "{marker}" || exit 1
+    echo "{python}"
+    ;;
+  *"install --no-config 3.13"*)
+    : > "{marker}"
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+                marker = marker.display(),
+                python = python.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let resolved = ResolvedPythonBackend::resolve_with(
+            config::PythonBackend::Uv,
+            Some("3.13"),
+            None,
+            Some(&uv),
+            None,
+        )
+        .unwrap();
+
+        assert!(marker.exists());
+        assert_eq!(resolved.interpreter(), python);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_uv_rejects_resolved_version_that_does_not_match_pin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let python = write_fake_runtime(&workspace_path, "managed-python", "3.12.9");
+        let uv = workspace_path.join("uv");
+        fs::write(&uv, format!("#!/bin/sh\necho '{}'\n", python.display())).unwrap();
+        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = ResolvedPythonBackend::resolve_with(
+            config::PythonBackend::Uv,
+            Some("3.13"),
+            None,
+            Some(&uv),
+            None,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("actual version is 3.12.9"));
+    }
+
+    fn test_environment_plan(
+        environment_path: &Path,
+        version: Option<&str>,
+        dependencies: DependencyPlan,
+    ) -> PythonEnvironmentPlan {
+        test_environment_plan_with_profiles(
+            environment_path,
+            version,
+            dependencies,
+            &["docs".to_string()],
+        )
+    }
+
+    fn test_environment_plan_with_profiles(
+        environment_path: &Path,
+        version: Option<&str>,
+        dependencies: DependencyPlan,
+        selected_profiles: &[String],
+    ) -> PythonEnvironmentPlan {
+        test_environment_plan_for_scope(
+            PythonEnvironmentScope::Mirror,
+            environment_path,
+            version,
+            dependencies,
+            selected_profiles,
+        )
+    }
+
+    fn test_environment_plan_for_scope(
+        scope: PythonEnvironmentScope,
+        environment_path: &Path,
+        version: Option<&str>,
+        dependencies: DependencyPlan,
+        selected_profiles: &[String],
+    ) -> PythonEnvironmentPlan {
+        let runtime = ResolvedPythonRuntime::from_effective_backend(
+            EffectivePythonBackend::Pip,
+            "3.13.7",
+            "cpython-313",
+            "linux",
+            "x86_64",
+            "/fake/python3",
+        );
+        PythonEnvironmentRequest::new(
+            scope,
+            environment_path,
+            version.map(str::to_owned),
+            config::PythonBackend::Pip,
+            runtime,
+            selected_profiles.iter().cloned(),
+            dependencies,
+        )
+        .plan()
+    }
+
+    #[test]
+    fn test_pinned_mirror_path_uses_complete_plan_identity() {
+        let mirror = PathBuf::from("mirror");
+        let first = test_environment_plan(
+            &mirror,
+            Some("3.13"),
+            DependencyPlan::from_packages(["alpha"]),
+        );
+        let changed = test_environment_plan(
+            &mirror,
+            Some("3.13"),
+            DependencyPlan::from_packages(["beta"]),
+        );
+        let unpinned =
+            test_environment_plan(&mirror, None, DependencyPlan::from_packages(["alpha"]));
+
+        assert_ne!(
+            mirror_venv_dir_for_plan(&mirror, &first),
+            mirror_venv_dir_for_plan(&mirror, &changed)
+        );
         assert_eq!(
-            mirror_venv_dir_for_request(&mirror, None),
+            mirror_venv_dir_for_plan(&mirror, &unpinned),
             mirror.join(".venv")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_missing_state_is_legacy_compatible_only_for_matching_runtime() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let environment_path = workspace_path.join(".venv");
+        let python = get_venv_python_path(&environment_path);
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::copy(
+            write_fake_runtime(&workspace_path, "fake-python", "3.13.7"),
+            &python,
+        )
+        .unwrap();
+        let plan = test_environment_plan(
+            &environment_path,
+            Some("3.13"),
+            DependencyPlan::from_packages(["alpha"]),
+        );
+
         assert_eq!(
-            mirror_venv_dir_for_request(&mirror, Some("3.13")),
-            mirror.join(".venvs").join("python-3-13")
+            inspect_existing_environment(&plan, false).unwrap(),
+            ExistingEnvironmentDisposition::LegacyCompatible
         );
+
+        fs::copy(
+            write_fake_runtime(&workspace_path, "other-python", "3.13.8"),
+            &python,
+        )
+        .unwrap();
+        let error = inspect_existing_environment(&plan, false).unwrap_err();
+        assert!(error.to_string().contains("Use --force"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_state_identity_mismatch_requires_force() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let environment_path = workspace_path.join(".venv");
+        let python = get_venv_python_path(&environment_path);
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::copy(
+            write_fake_runtime(&workspace_path, "fake-python", "3.13.7"),
+            &python,
+        )
+        .unwrap();
+        let previous = test_environment_plan(
+            &environment_path,
+            Some("3.13"),
+            DependencyPlan::from_packages(["alpha"]),
+        );
+        let current = test_environment_plan(
+            &environment_path,
+            Some("3.13"),
+            DependencyPlan::from_packages(["beta"]),
+        );
+        write_environment_state(&environment_path, &previous).unwrap();
+
+        let error = inspect_existing_environment(&current, false).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("different Python environment identity"));
         assert_eq!(
-            mirror_venv_dir_for_request(&mirror, Some("3.13.7")),
-            mirror.join(".venvs").join("python-3-13-7")
+            inspect_existing_environment(&current, true).unwrap(),
+            ExistingEnvironmentDisposition::MissingOrBroken
         );
-        assert_ne!(
-            mirror_venv_dir_for_request(&mirror, Some("3.13")),
-            mirror_venv_dir_for_request(&mirror, Some("3.14"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unpinned_shared_environment_preserves_additive_legacy_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let environment_path = workspace_path.join(".venv");
+        let python = get_venv_python_path(&environment_path);
+        fs::create_dir_all(python.parent().unwrap()).unwrap();
+        fs::write(
+            &python,
+            r#"#!/bin/sh
+echo "cim-python-version=3.13.7"
+echo "cim-python-implementation=cpython-313"
+echo "cim-python-os=linux"
+echo "cim-python-architecture=x86_64"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let previous = test_environment_plan(
+            &environment_path,
+            None,
+            DependencyPlan::from_packages(["a"]),
         );
+        write_environment_state(&environment_path, &previous).unwrap();
+        let current = test_environment_plan(
+            &environment_path,
+            None,
+            DependencyPlan::from_packages(["b"]),
+        );
+
+        assert_eq!(
+            inspect_existing_environment(&current, false).unwrap(),
+            ExistingEnvironmentDisposition::LegacyCompatible
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_matching_environment_state_still_installs_requested_packages() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let environment_path = workspace_path.join(".venv");
+        let venv_python = get_venv_python_path(&environment_path);
+        fs::create_dir_all(venv_python.parent().unwrap()).unwrap();
+        let install_marker = workspace_path.join("pip-install-ran");
+        fs::write(
+            &venv_python,
+            format!(
+                r#"#!/bin/sh
+case "$*" in
+  *cim-python-version*)
+    echo "cim-python-version=3.13.7"
+    echo "cim-python-implementation=cpython-313"
+    echo "cim-python-os=linux"
+    echo "cim-python-architecture=x86_64"
+    ;;
+  *"-m pip install"*)
+    printf '%s\n' "$*" > "{marker}"
+    ;;
+esac
+exit 0
+"#,
+                marker = install_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&venv_python, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let plan = test_environment_plan(
+            &environment_path,
+            Some("3.13"),
+            DependencyPlan::from_packages(["alpha"]),
+        );
+        write_environment_state(&environment_path, &plan).unwrap();
+        let backend = ResolvedPythonBackend::Pip {
+            python: PathBuf::from("/unused/python"),
+        };
+
+        update_direct_environment(
+            &backend,
+            &plan,
+            &["alpha".to_string()],
+            &workspace_path,
+            None,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(install_marker).unwrap().trim(),
+            "-m pip install --trusted-host pypi.org --trusted-host pypi.python.org --trusted-host files.pythonhosted.org alpha"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_staged_environment_is_not_published_after_dependency_mutation() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let dependency_file = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    requirements: [requirements.txt]
+default: docs
+"#,
+        );
+        let requirements_file =
+            write_test_file(&workspace_path, "requirements.txt", "alpha==1.0\n");
+        let replacement =
+            write_test_file(&workspace_path, "requirements.changed.txt", "alpha==2.0\n");
+        let resolved = resolve_workspace_dependencies(
+            &workspace_path,
+            std::slice::from_ref(&dependency_file),
+            None,
+        )
+        .unwrap();
+        let environment_path = workspace_path.join(".venv");
+        fs::create_dir_all(&environment_path).unwrap();
+        fs::write(environment_path.join("old"), "preserve me").unwrap();
+        let plan = test_environment_plan_for_scope(
+            PythonEnvironmentScope::Workspace,
+            &environment_path,
+            None,
+            resolved.dependency_plan.clone(),
+            &resolved.selected_profile_labels,
+        );
+        let installer = write_mutating_installer(
+            &workspace_path,
+            "mutating-python",
+            &requirements_file.display().to_string(),
+            &requirements_file,
+            &replacement,
+        );
+        let backend = ResolvedPythonBackend::Pip { python: installer };
+
+        let error = update_direct_environment(
+            &backend,
+            &plan,
+            &build_workspace_resolver_args(&resolved),
+            &workspace_path,
+            None,
+            true,
+            || resolved.validate_environment_plan(&workspace_path, &plan),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("dependency fingerprint changed"));
+        assert_eq!(
+            fs::read_to_string(environment_path.join("old")).unwrap(),
+            "preserve me"
+        );
+        assert!(!environment_state_path(&environment_path).exists());
+        assert_eq!(
+            fs::read_to_string(&requirements_file).unwrap(),
+            "alpha==2.0\n"
+        );
+        assert!(!fs::read_dir(&workspace_path).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("cim-staging")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_matching_environment_state_is_invalidated_after_profile_mutation() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let dependency_file = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    packages: [alpha]
+  dev:
+    packages: [alpha]
+default: docs
+"#,
+        );
+        let replacement = write_test_file(
+            &workspace_path,
+            "python-dependencies.changed.yml",
+            r#"profiles:
+  docs:
+    packages: [alpha]
+  dev:
+    packages: [alpha]
+default: dev
+"#,
+        );
+        let resolved = resolve_workspace_dependencies(
+            &workspace_path,
+            std::slice::from_ref(&dependency_file),
+            None,
+        )
+        .unwrap();
+        let environment_path = workspace_path.join(".venv");
+        let plan = test_environment_plan_for_scope(
+            PythonEnvironmentScope::Workspace,
+            &environment_path,
+            None,
+            resolved.dependency_plan.clone(),
+            &resolved.selected_profile_labels,
+        );
+        let installer = write_mutating_installer(
+            &workspace_path,
+            "mutating-python",
+            "alpha",
+            &dependency_file,
+            &replacement,
+        );
+        let venv_python = get_venv_python_path(&environment_path);
+        fs::create_dir_all(venv_python.parent().unwrap()).unwrap();
+        fs::copy(&installer, &venv_python).unwrap();
+        write_environment_state(&environment_path, &plan).unwrap();
+        let backend = ResolvedPythonBackend::Pip { python: installer };
+
+        let error = update_direct_environment(
+            &backend,
+            &plan,
+            &build_workspace_resolver_args(&resolved),
+            &workspace_path,
+            None,
+            false,
+            || resolved.validate_environment_plan(&workspace_path, &plan),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("dependency profiles changed"));
+        assert!(error.to_string().contains("state was removed"));
+        assert!(!environment_state_path(&environment_path).exists());
+        assert!(environment_path
+            .join(PYTHON_ENVIRONMENT_INVALID_FILE)
+            .exists());
+        assert_eq!(
+            inspect_existing_environment(&plan, false).unwrap(),
+            ExistingEnvironmentDisposition::MissingOrBroken
+        );
+        assert!(venv_python.exists());
+        assert!(fs::read_to_string(&dependency_file)
+            .unwrap()
+            .contains("default: dev"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_publication_restores_previous_environment_on_switch_failure() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let target = workspace_path.join(".venv");
+        let staged = workspace_path.join(".venv-staged");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old"), "old").unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("new"), "new").unwrap();
+        let mut rename_count = 0;
+
+        let error = PublishedPath::publish_with(&staged, &target, |source, destination| {
+            rename_count += 1;
+            if rename_count == 2 {
+                Err(io::Error::other("injected publication failure"))
+            } else {
+                fs::rename(source, destination)
+            }
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("injected publication failure"));
+        assert_eq!(fs::read_to_string(target.join("old")).unwrap(), "old");
+        assert!(staged.join("new").exists());
+    }
+
+    #[test]
+    fn test_publication_rollback_restores_superseded_environment() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let target = workspace_path.join(".venv");
+        let staged = workspace_path.join(".venv-staged");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old"), "old").unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("new"), "new").unwrap();
+
+        let publication = PublishedPath::publish(&staged, &target).unwrap();
+        assert_eq!(fs::read_to_string(target.join("new")).unwrap(), "new");
+
+        publication.rollback().unwrap();
+
+        assert_eq!(fs::read_to_string(target.join("old")).unwrap(), "old");
+        assert!(!target.join("new").exists());
+        assert!(!staged.exists());
     }
 
     // Test helper function to create a temporary workspace
     fn create_test_workspace() -> (TempDir, PathBuf) {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir =
+            TempDir::new_in(env!("CARGO_MANIFEST_DIR")).expect("Failed to create temp dir");
         let workspace_path = temp_dir.path().to_path_buf();
         (temp_dir, workspace_path)
     }
 
     #[cfg(unix)]
-    fn write_fake_venv_python(venv_dir: &Path, version: &str) {
+    fn write_fake_runtime(root: &Path, name: &str, version: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
-        let python = get_venv_python_path(venv_dir);
-        fs::create_dir_all(python.parent().unwrap()).unwrap();
-        fs::write(&python, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
-        fs::set_permissions(python, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = root.join(name);
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in
+  *sys.executable*)
+    printf '%s\n' "$0"
+    ;;
+  *cim-python-version*)
+    echo "cim-python-version={version}"
+    echo "cim-python-implementation=cpython-313"
+    echo "cim-python-os=linux"
+    echo "cim-python-architecture=x86_64"
+    ;;
+  *)
+    echo "{version}"
+    ;;
+esac
+"#
+        );
+        fs::write(&path, script).expect("failed to write fake Python");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("failed to make fake Python executable");
+        path
+    }
+
+    #[cfg(unix)]
+    fn write_mutating_installer(
+        root: &Path,
+        name: &str,
+        trigger: &str,
+        mutation_source: &Path,
+        replacement: &Path,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = root.join(name);
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then
+  mkdir -p "$3/bin"
+  cp "$0" "$3/bin/python3"
+  chmod +x "$3/bin/python3"
+  exit 0
+fi
+if [ "$1" = "-c" ]; then
+  echo "cim-python-version=3.13.7"
+  echo "cim-python-implementation=cpython-313"
+  echo "cim-python-os=linux"
+  echo "cim-python-architecture=x86_64"
+  exit 0
+fi
+case "$*" in
+  *"{trigger}"*)
+    cp "{replacement}" "{source}"
+    ;;
+esac
+exit 0
+"#,
+            trigger = trigger,
+            replacement = replacement.display(),
+            source = mutation_source.display(),
+        );
+        fs::write(&path, script).expect("failed to write mutating installer");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .expect("failed to make mutating installer executable");
+        path
+    }
+
+    fn write_test_file(root: &Path, relative: &str, contents: &str) -> PathBuf {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("failed to create fixture directory");
+        }
+        fs::write(&path, contents).expect("failed to write fixture");
+        path
+    }
+
+    fn python_dependencies_fixture(default: &str, profiles: &[(&str, &[&str])]) -> String {
+        let mut yaml = String::from("profiles:\n");
+        for (profile, packages) in profiles {
+            yaml.push_str(&format!("  {}:\n    packages:\n", profile));
+            for package in *packages {
+                yaml.push_str(&format!("      - {}\n", package));
+            }
+        }
+        yaml.push_str(&format!("default: {}\n", default));
+        yaml
+    }
+
+    #[test]
+    fn test_resolves_each_workspace_dependency_default_and_explicit_override() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            &python_dependencies_fixture(
+                "docs",
+                &[
+                    ("docs", &["sphinx", "shared"]),
+                    ("dev", &["pytest", "shared"]),
+                ],
+            ),
+        );
+        write_test_file(
+            &workspace_path,
+            ".cim/target-overlays/base-python-dependencies.yml",
+            &python_dependencies_fixture(
+                "base",
+                &[
+                    ("base", &["base-tool", "shared"]),
+                    ("dev", &["mypy", "shared"]),
+                ],
+            ),
+        );
+        let files =
+            dsdk_cli::workspace::discover_dependency_files(&workspace_path, PYTHON_DEPS_FILE);
+
+        let defaults = resolve_workspace_dependencies(&workspace_path, &files, None).unwrap();
+        assert_eq!(defaults.packages, vec!["base-tool", "shared", "sphinx"]);
+        assert!(defaults
+            .selected_profile_labels
+            .iter()
+            .any(|label| label.starts_with("docs from python-dependencies.yml")));
+        assert!(defaults.selected_profile_labels.iter().any(|label| {
+            label.starts_with("base from .cim/target-overlays/base-python-dependencies.yml")
+        }));
+
+        let overridden =
+            resolve_workspace_dependencies(&workspace_path, &files, Some("dev")).unwrap();
+        assert_eq!(overridden.packages, vec!["mypy", "pytest", "shared"]);
+        assert!(overridden
+            .selected_profile_labels
+            .iter()
+            .all(|label| label.starts_with("dev from ")));
+    }
+
+    #[test]
+    fn test_docs_resolution_aggregates_inherited_inputs_and_prefers_docs() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let primary = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    packages: [sphinx, shared]
+    requirements: [requirements/primary.txt]
+  dev:
+    packages: [pytest]
+default: dev
+"#,
+        );
+        let inherited = write_test_file(
+            &workspace_path,
+            ".cim/target-overlays/base-python-dependencies.yml",
+            r#"profiles:
+  docs:
+    packages: [mkdocs, shared]
+    requirements: [requirements/inherited.txt]
+  build:
+    packages: [build-tool]
+default: build
+"#,
+        );
+        let root = write_test_file(
+            &workspace_path,
+            ".cim/target-overlays/root-python-dependencies.yml",
+            r#"profiles:
+  foundation:
+    packages: [root-tool]
+default: foundation
+"#,
+        );
+        write_test_file(
+            &workspace_path,
+            "requirements/primary.txt",
+            "primary-dependency==1\n",
+        );
+        write_test_file(
+            &workspace_path,
+            "requirements/inherited.txt",
+            "inherited-dependency==1\n",
+        );
+
+        let resolved =
+            resolve_workspace_docs_dependencies(&workspace_path, &[primary, inherited, root])
+                .unwrap();
+
+        assert_eq!(
+            resolved.packages,
+            vec!["mkdocs", "root-tool", "shared", "sphinx"]
+        );
+        assert_eq!(
+            resolved.requirements_files,
+            vec![
+                workspace_path.join("requirements/inherited.txt"),
+                workspace_path.join("requirements/primary.txt")
+            ]
+        );
+        assert_eq!(resolved.dependency_plan.requirements().len(), 6);
+        assert_eq!(
+            resolved
+                .selected_profile_labels
+                .iter()
+                .filter(|label| label.starts_with("docs from "))
+                .count(),
+            2
+        );
+        assert!(resolved
+            .selected_profile_labels
+            .iter()
+            .any(|label| label.starts_with("foundation from ")));
+    }
+
+    #[test]
+    fn test_docs_rejects_existing_malformed_dependency_file() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            "profiles:\n  docs: [unterminated\n",
+        );
+
+        let error = ensure_docs_dependencies(
+            &workspace_path,
+            None,
+            Some("3.13"),
+            config::PythonBackend::Pip,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("Could not resolve workspace Python dependencies"));
+        assert!(error.contains(PYTHON_DEPS_FILE));
+        assert!(!error.contains("CIM documentation defaults"));
+        assert!(!workspace_path.join(".venv").exists());
+    }
+
+    #[test]
+    fn test_explicit_profile_must_exist_in_every_dependency_file() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let primary = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            &python_dependencies_fixture("docs", &[("docs", &["sphinx"])]),
+        );
+        let inherited_one = write_test_file(
+            &workspace_path,
+            ".cim/target-overlays/base-python-dependencies.yml",
+            &python_dependencies_fixture("base", &[("base", &["base-tool"])]),
+        );
+        let inherited_two = write_test_file(
+            &workspace_path,
+            ".cim/target-overlays/root-python-dependencies.yml",
+            &python_dependencies_fixture("root", &[("root", &["root-tool"])]),
+        );
+
+        let error = resolve_workspace_dependencies(
+            &workspace_path,
+            &[primary, inherited_one, inherited_two],
+            Some("dev"),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("profile(s) not found: dev"));
+        assert!(error.contains("python-dependencies.yml"));
+        assert!(error.contains("base-python-dependencies.yml"));
+        assert!(error.contains("root-python-dependencies.yml"));
+    }
+
+    #[test]
+    fn test_workspace_resolver_uses_one_deduplicated_input_list() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let dependency_file = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    packages:
+      - zed
+      - alpha
+      - alpha
+    requirements:
+      - requirements/base.txt
+      - requirements/base.txt
+      - requirements/other.txt
+default: docs
+"#,
+        );
+        write_test_file(
+            &workspace_path,
+            "requirements/base.txt",
+            "-r \"nested/common requirements.txt\"\n--constraint=constraints.txt\n",
+        );
+        write_test_file(
+            &workspace_path,
+            "requirements/other.txt",
+            "--requirement=\"nested/common requirements.txt\"\n",
+        );
+        write_test_file(
+            &workspace_path,
+            "requirements/nested/common requirements.txt",
+            "private-package @ https://user:secret@example.invalid/archive.whl\n",
+        );
+        write_test_file(
+            &workspace_path,
+            "requirements/constraints.txt",
+            "urllib3<3\n",
+        );
+
+        let resolved =
+            resolve_workspace_dependencies(&workspace_path, &[dependency_file], None).unwrap();
+        let args = build_workspace_resolver_args(&resolved);
+
+        assert_eq!(&args[..2], ["alpha", "zed"]);
+        assert_eq!(
+            args.iter()
+                .filter(|argument| argument.as_str() == "-r")
+                .count(),
+            2
+        );
+        assert_eq!(resolved.requirements_files.len(), 2);
+        assert_eq!(
+            resolved
+                .dependency_plan
+                .requirements()
+                .iter()
+                .filter(|requirement| matches!(
+                    requirement,
+                    NormalizedRequirement::RequirementsFile { .. }
+                ))
+                .count(),
+            4
+        );
+        assert!(!format!("{:?}", resolved.dependency_plan).contains("user:secret"));
+    }
+
+    #[test]
+    fn test_requirement_validation_reports_all_top_level_and_nested_missing_files() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let dependency_file = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    requirements:
+      - requirements/missing-top.txt
+      - requirements/base.txt
+default: docs
+"#,
+        );
+        write_test_file(
+            &workspace_path,
+            "requirements/base.txt",
+            "-r missing-nested.txt\n-c missing-constraints.txt\n",
+        );
+
+        let error = resolve_workspace_dependencies(&workspace_path, &[dependency_file], None)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("requirements/missing-top.txt"));
+        assert!(error.contains("missing-nested.txt"));
+        assert!(error.contains("missing-constraints.txt"));
+    }
+
+    #[test]
+    fn test_dependency_fingerprint_changes_when_nested_requirement_changes() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let dependency_file = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    requirements:
+      - requirements/base.txt
+default: docs
+"#,
+        );
+        write_test_file(
+            &workspace_path,
+            "requirements/base.txt",
+            "--requirement nested.txt\n",
+        );
+        let nested = write_test_file(&workspace_path, "requirements/nested.txt", "example==1.0\n");
+
+        let first = resolve_workspace_dependencies(
+            &workspace_path,
+            std::slice::from_ref(&dependency_file),
+            None,
+        )
+        .unwrap();
+        fs::write(&nested, "example==2.0\n").expect("failed to change nested requirement");
+        let second =
+            resolve_workspace_dependencies(&workspace_path, &[dependency_file], None).unwrap();
+
+        assert_ne!(
+            first.dependency_plan.fingerprint(),
+            second.dependency_plan.fingerprint()
+        );
+    }
+
+    #[test]
+    fn test_local_directory_content_changes_dependency_fingerprint() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let dependency_file = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    requirements:
+      - requirements/base.txt
+default: docs
+"#,
+        );
+        write_test_file(
+            &workspace_path,
+            "requirements/base.txt",
+            "package @ ./local-package\n",
+        );
+        let package_file = write_test_file(
+            &workspace_path,
+            "local-package/src/example.py",
+            "VALUE = 1\n",
+        );
+
+        let first = resolve_workspace_dependencies(
+            &workspace_path,
+            std::slice::from_ref(&dependency_file),
+            None,
+        )
+        .unwrap();
+        fs::write(&package_file, "VALUE = 2\n").expect("failed to change local package");
+        let second =
+            resolve_workspace_dependencies(&workspace_path, &[dependency_file], None).unwrap();
+
+        assert_ne!(
+            first.dependency_plan.fingerprint(),
+            second.dependency_plan.fingerprint()
+        );
+        assert!(
+            !format!("{:?}", first.dependency_plan).contains(&workspace_path.display().to_string())
+        );
+        assert!(!format!("{:?}", first.dependency_plan).contains("VALUE = 1"));
+    }
+
+    #[test]
+    fn test_identical_local_directory_content_has_identical_dependency_fingerprint() {
+        let (_first_temp_dir, first_workspace) = create_test_workspace();
+        let first_dependency_file = write_test_file(
+            &first_workspace,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    requirements: [requirements/base.txt]
+default: docs
+"#,
+        );
+        write_test_file(
+            &first_workspace,
+            "requirements/base.txt",
+            "./local-package\n",
+        );
+        write_test_file(&first_workspace, "local-package/a.txt", "alpha\n");
+        write_test_file(&first_workspace, "local-package/nested/b.txt", "beta\n");
+
+        let (_second_temp_dir, second_workspace) = create_test_workspace();
+        let second_dependency_file = write_test_file(
+            &second_workspace,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    requirements: [requirements/base.txt]
+default: docs
+"#,
+        );
+        write_test_file(
+            &second_workspace,
+            "requirements/base.txt",
+            "./local-package\n",
+        );
+        write_test_file(&second_workspace, "local-package/nested/b.txt", "beta\n");
+        write_test_file(&second_workspace, "local-package/a.txt", "alpha\n");
+
+        let first =
+            resolve_workspace_dependencies(&first_workspace, &[first_dependency_file], None)
+                .unwrap();
+        let second =
+            resolve_workspace_dependencies(&second_workspace, &[second_dependency_file], None)
+                .unwrap();
+
+        assert_eq!(
+            first.dependency_plan.fingerprint(),
+            second.dependency_plan.fingerprint()
+        );
+    }
+
+    #[test]
+    fn test_editable_local_sources_reject_shared_workspace_environment() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let dependency_file = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    requirements: [requirements/base.txt]
+default: docs
+"#,
+        );
+        fs::create_dir_all(workspace_path.join("local-package")).unwrap();
+        write_test_file(
+            &workspace_path,
+            "local-package/pyproject.toml",
+            "[build-system]\n",
+        );
+        let absolute = workspace_path.join("local-package");
+        let mut resolved = None;
+        for requirement in [
+            "-e ./local-package".to_string(),
+            "--editable ./local-package".to_string(),
+            "-e=./local-package".to_string(),
+            "-e./local-package".to_string(),
+            "--editable=./local-package".to_string(),
+            format!("-e {}", absolute.display()),
+        ] {
+            write_test_file(
+                &workspace_path,
+                "requirements/base.txt",
+                &format!("{requirement}\n"),
+            );
+            resolved = Some(
+                resolve_workspace_dependencies(
+                    &workspace_path,
+                    std::slice::from_ref(&dependency_file),
+                    None,
+                )
+                .unwrap(),
+            );
+            assert!(!resolved.as_ref().unwrap().is_shareable());
+        }
+        let resolved = resolved.unwrap();
+        assert!(!resolved.is_shareable());
+        let error = install_resolved_workspace_dependencies(
+            &workspace_path,
+            &PipInstallOptions {
+                force: false,
+                symlink: true,
+                profile_override: None,
+                mirror_path: &workspace_path,
+                direnv_cfg: None,
+                python_version: None,
+                python_backend: config::PythonBackend::Pip,
+                cert_validation: None,
+            },
+            &resolved,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("editable local sources"));
+        assert!(error.contains("without `--symlink`"));
+        assert!(error.contains("direct workspace environment"));
+        assert!(!format!("{:?}", resolved.dependency_plan)
+            .contains(&workspace_path.display().to_string()));
+    }
+
+    #[test]
+    fn test_resolves_supported_non_editable_local_distribution_forms() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let dependency_file = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    requirements: [requirements/base.txt]
+default: docs
+"#,
+        );
+        write_test_file(
+            &workspace_path,
+            "local-package/pyproject.toml",
+            "[build-system]\n",
+        );
+        let absolute = workspace_path.join("local-package");
+        for requirement in [
+            "./local-package".to_string(),
+            absolute.display().to_string(),
+            format!("file://{}", absolute.display()),
+            "package @ ./local-package".to_string(),
+            "package@./local-package".to_string(),
+            format!("package @ file://{}", absolute.display()),
+        ] {
+            write_test_file(
+                &workspace_path,
+                "requirements/base.txt",
+                &format!("{requirement}\n"),
+            );
+            let resolved = resolve_workspace_dependencies(
+                &workspace_path,
+                std::slice::from_ref(&dependency_file),
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(
+                resolved.dependency_plan.requirements().len(),
+                2,
+                "failed to fingerprint {requirement}"
+            );
+            assert!(resolved.is_shareable());
+        }
+    }
+
+    #[test]
+    fn test_inline_and_find_links_local_sources_affect_fingerprint() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let dependency_file = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    packages: [./local-package]
+    requirements: [requirements/base.txt]
+default: docs
+"#,
+        );
+        let source_file =
+            write_test_file(&workspace_path, "local-package/__init__.py", "VALUE = 1\n");
+        write_test_file(&workspace_path, "wheelhouse/example.whl", "wheel-one");
+        write_test_file(
+            &workspace_path,
+            "requirements/base.txt",
+            "--find-links ./wheelhouse\nexample==1\n",
+        );
+
+        let first = resolve_workspace_dependencies(
+            &workspace_path,
+            std::slice::from_ref(&dependency_file),
+            None,
+        )
+        .unwrap();
+        fs::write(&source_file, "VALUE = 2\n").unwrap();
+        let changed_package = resolve_workspace_dependencies(
+            &workspace_path,
+            std::slice::from_ref(&dependency_file),
+            None,
+        )
+        .unwrap();
+        assert_ne!(
+            first.dependency_plan.fingerprint(),
+            changed_package.dependency_plan.fingerprint()
+        );
+
+        fs::write(workspace_path.join("wheelhouse/example.whl"), "wheel-two").unwrap();
+        let changed_wheel =
+            resolve_workspace_dependencies(&workspace_path, &[dependency_file], None).unwrap();
+        assert_ne!(
+            changed_package.dependency_plan.fingerprint(),
+            changed_wheel.dependency_plan.fingerprint()
+        );
+    }
+
+    #[test]
+    fn test_remote_requirements_are_not_local_distribution_sources() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let dependency_file = write_test_file(
+            &workspace_path,
+            PYTHON_DEPS_FILE,
+            r#"profiles:
+  docs:
+    requirements: [requirements/base.txt]
+default: docs
+"#,
+        );
+        fs::create_dir_all(workspace_path.join("requests")).unwrap();
+        write_test_file(
+            &workspace_path,
+            "requirements/base.txt",
+            "requests[security]\narchive @ https://example.invalid/archive.whl\n",
+        );
+
+        let resolved =
+            resolve_workspace_dependencies(&workspace_path, &[dependency_file], None).unwrap();
+
+        assert!(resolved.is_shareable());
+        assert_eq!(resolved.dependency_plan.requirements().len(), 1);
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_existing_venv_accepts_matching_minor_and_rejects_different_patch() {
-        let (_temp_dir, workspace_path) = create_test_workspace();
-        let venv_dir = workspace_path.join(".venv");
-        write_fake_venv_python(&venv_dir, "3.13.7");
+    fn test_local_distribution_fingerprint_tracks_symlink_target() {
+        use std::os::unix::fs::symlink;
 
-        assert!(existing_venv_matches_request(&venv_dir, Some("3.13")).unwrap());
-        assert!(existing_venv_matches_request(&venv_dir, Some("3.13.7")).unwrap());
-        let err = existing_venv_matches_request(&venv_dir, Some("3.13.8")).unwrap_err();
-        assert!(err.to_string().contains("uses Python 3.13.7"));
-        assert!(err.to_string().contains("--force"));
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let target_file = write_test_file(&workspace_path, "target-one/content.txt", "original\n");
+        fs::create_dir_all(workspace_path.join("target-two")).unwrap();
+        let link = workspace_path.join("package-link");
+        symlink("target-one", &link).unwrap();
+
+        let first = fingerprint_local_distribution(&link).unwrap();
+        fs::write(&target_file, "changed\n").unwrap();
+        let changed_content = fingerprint_local_distribution(&link).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink("target-two", &link).unwrap();
+        let changed_target = fingerprint_local_distribution(&link).unwrap();
+
+        assert_ne!(first, changed_content);
+        assert_ne!(changed_content, changed_target);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn test_broken_pinned_venv_is_repairable_but_mismatch_is_not() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn test_local_distribution_fingerprint_ignores_cim_transaction_artifacts() {
         let (_temp_dir, workspace_path) = create_test_workspace();
-        let venv_dir = workspace_path.join(".venv");
-        let python = get_venv_python_path(&venv_dir);
-        fs::create_dir_all(python.parent().unwrap()).unwrap();
-        fs::write(&python, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+        write_test_file(&workspace_path, "package/source.py", "VALUE = 1\n");
+        let first = fingerprint_local_distribution(&workspace_path).unwrap();
 
-        assert!(!existing_venv_matches_request(&venv_dir, Some("3.13")).unwrap());
+        fs::create_dir_all(workspace_path.join(".cim/docs/.venv")).unwrap();
+        fs::create_dir_all(workspace_path.join("..venv.cim-backup-123")).unwrap();
+        fs::write(
+            workspace_path.join("..venv.cim-backup-123/installed.txt"),
+            "generated",
+        )
+        .unwrap();
+        let second = fingerprint_local_distribution(&workspace_path).unwrap();
 
-        write_fake_venv_python(&venv_dir, "3.14.1");
-        let err = existing_venv_matches_request(&venv_dir, Some("3.13")).unwrap_err();
-        assert!(err.to_string().contains("requires Python 3.13"));
+        assert_eq!(first, second);
     }
 
     #[test]
     fn test_installed_python_resolution_never_falls_back_from_pin() {
-        let err = resolve_installed_python("99.99", None).unwrap_err();
+        let err = ResolvedPythonBackend::resolve_with(
+            config::PythonBackend::Pip,
+            Some("99.99"),
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
 
         assert!(err.to_string().contains("Python 99.99 is required"));
         assert!(err
@@ -2762,10 +5351,33 @@ mod tests {
         let (_temp_dir, workspace_path) = create_test_workspace();
         let venv_dir = workspace_path.join(".venv");
 
-        run_python_venv_creation(&venv_dir, Some(&request), None).unwrap();
+        let (backend, plan) = build_python_environment_plan(
+            PythonEnvironmentScope::Workspace,
+            venv_dir.clone(),
+            Some(&request),
+            config::PythonBackend::Pip,
+            &[],
+            DependencyPlan::default(),
+            Some(&workspace_path),
+        )
+        .unwrap();
+        update_direct_environment(
+            &backend,
+            &plan,
+            &[],
+            &workspace_path,
+            None,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
 
         let venv_version = read_python_version(&get_venv_python_path(&venv_dir)).unwrap();
         assert!(python_version_matches(&venv_version, &request).unwrap());
+        assert_eq!(
+            inspect_existing_environment(&plan, false).unwrap(),
+            ExistingEnvironmentDisposition::Matching
+        );
     }
 
     #[cfg(unix)]
@@ -2781,8 +5393,8 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&fake_python, fs::Permissions::from_mode(0o755)).unwrap();
-        let backend = PythonBackend::Pip {
-            python: Some(fake_python),
+        let backend = ResolvedPythonBackend::Pip {
+            python: fake_python,
         };
 
         let err = backend
@@ -2794,156 +5406,101 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_direct_venv_mismatch_is_preserved_without_force() {
+    fn test_workspace_install_reuses_existing_symlink_until_forced_local() {
         let (_temp_dir, workspace_path) = create_test_workspace();
         let (_mirror_temp_dir, mirror_path) = create_test_workspace();
-        let venv_dir = workspace_path.join(".venv");
-        write_fake_venv_python(&venv_dir, "3.14.1");
-        let python_before = fs::read(get_venv_python_path(&venv_dir)).unwrap();
+        let resolved = ResolvedWorkspaceDependencies::empty();
+        let shared_options = PipInstallOptions {
+            force: false,
+            symlink: true,
+            profile_override: None,
+            mirror_path: &mirror_path,
+            direnv_cfg: None,
+            python_version: None,
+            python_backend: config::PythonBackend::Pip,
+            cert_validation: None,
+        };
 
-        let manager =
-            VenvManager::new(workspace_path, mirror_path).with_python_version(Some("3.13"));
-        let err = manager.create_venv_direct(false).unwrap_err();
+        install_resolved_workspace_dependencies(&workspace_path, &shared_options, &resolved)
+            .unwrap();
+        let workspace_venv = workspace_path.join(".venv");
+        assert!(fs::symlink_metadata(&workspace_venv)
+            .unwrap()
+            .file_type()
+            .is_symlink());
 
-        assert!(err.to_string().contains("requires Python 3.13"));
-        assert_eq!(
-            fs::read(get_venv_python_path(&venv_dir)).unwrap(),
-            python_before
-        );
+        install_resolved_workspace_dependencies(
+            &workspace_path,
+            &PipInstallOptions {
+                force: false,
+                symlink: false,
+                profile_override: None,
+                mirror_path: &mirror_path,
+                direnv_cfg: None,
+                python_version: None,
+                python_backend: config::PythonBackend::Pip,
+                cert_validation: None,
+            },
+            &resolved,
+        )
+        .unwrap();
+        assert!(fs::symlink_metadata(&workspace_venv)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        install_resolved_workspace_dependencies(
+            &workspace_path,
+            &PipInstallOptions {
+                force: true,
+                symlink: false,
+                profile_override: None,
+                mirror_path: &mirror_path,
+                direnv_cfg: None,
+                python_version: None,
+                python_backend: config::PythonBackend::Pip,
+                cert_validation: None,
+            },
+            &resolved,
+        )
+        .unwrap();
+        assert!(!fs::symlink_metadata(&workspace_venv)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(dsdk_cli::workspace::venv_is_deeply_functional(
+            &workspace_venv
+        ));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_venv_exists_true() {
-        let (_temp_dir, workspace_path) = create_test_workspace();
-        let venv_dir = workspace_path.join(".venv");
-        let bin_dir = get_venv_bin_dir(&venv_dir);
-        fs::create_dir_all(&bin_dir).expect("Failed to create venv structure");
-
-        // Create python3 executable (empty file is fine for test)
-        let python_exe = get_venv_python_path(&venv_dir);
-        fs::write(&python_exe, "").expect("Failed to create python file");
-
-        assert!(venv_exists(&venv_dir));
-    }
-
-    #[test]
-    fn test_venv_exists_false() {
-        let (_temp_dir, workspace_path) = create_test_workspace();
-        let venv_dir = workspace_path.join(".venv");
-        assert!(!venv_exists(&venv_dir));
-
-        // Create .venv dir but no python3 executable
-        fs::create_dir_all(&venv_dir).expect("Failed to create venv dir");
-        assert!(!venv_exists(&venv_dir));
-    }
-
-    #[test]
-    fn test_create_venv_direct_stale_symlink_without_force_errors() {
-        let (_temp_dir, workspace_path) = create_test_workspace();
-        let (_mirror_temp_dir, mirror_path) = create_test_workspace();
-
-        // Simulate a `.venv` left over from an earlier `--symlink` install: a real venv
-        // dir in the mirror, symlinked into the workspace.
-        let mirror_venv_path = mirror_path.join(".venv");
-        fs::create_dir_all(&mirror_venv_path).expect("Failed to create mirror venv dir");
-        let workspace_venv_path = workspace_path.join(".venv");
-        std::os::unix::fs::symlink(&mirror_venv_path, &workspace_venv_path)
-            .expect("Failed to create symlink fixture");
-
-        let manager = VenvManager::new(workspace_path.clone(), mirror_path.clone());
-        let result = manager.create_venv_direct(false);
-
-        assert!(result.is_err());
-        let err_message = result.unwrap_err().to_string();
-        assert!(
-            err_message.contains("symlink"),
-            "expected error to mention the symlink, got: {}",
-            err_message
-        );
-
-        // The stale symlink must be left untouched, not silently trusted.
-        let metadata =
-            fs::symlink_metadata(&workspace_venv_path).expect("workspace .venv should exist");
-        assert!(metadata.file_type().is_symlink());
-    }
-
-    #[test]
-    fn test_create_venv_direct_stale_symlink_with_force_replaces() {
+    fn test_workspace_install_preserves_unexpected_symlink_without_force() {
         let (_temp_dir, workspace_path) = create_test_workspace();
         let (_mirror_temp_dir, mirror_path) = create_test_workspace();
+        let unexpected_target = workspace_path.join("old-shared-environment");
+        fs::create_dir_all(&unexpected_target).unwrap();
+        let workspace_venv = workspace_path.join(".venv");
+        std::os::unix::fs::symlink(&unexpected_target, &workspace_venv).unwrap();
 
-        let mirror_venv_path = mirror_path.join(".venv");
-        fs::create_dir_all(&mirror_venv_path).expect("Failed to create mirror venv dir");
-        let workspace_venv_path = workspace_path.join(".venv");
-        std::os::unix::fs::symlink(&mirror_venv_path, &workspace_venv_path)
-            .expect("Failed to create symlink fixture");
+        let error = install_resolved_workspace_dependencies(
+            &workspace_path,
+            &PipInstallOptions {
+                force: false,
+                symlink: false,
+                profile_override: None,
+                mirror_path: &mirror_path,
+                direnv_cfg: None,
+                python_version: None,
+                python_backend: config::PythonBackend::Pip,
+                cert_validation: None,
+            },
+            &ResolvedWorkspaceDependencies::empty(),
+        )
+        .unwrap_err();
 
-        let manager = VenvManager::new(workspace_path.clone(), mirror_path.clone());
-        let result = manager.create_venv_direct(true);
-
-        assert!(result.is_ok(), "expected success, got: {:?}", result);
-
-        // The symlink must be gone, replaced by a real local venv.
-        let metadata =
-            fs::symlink_metadata(&workspace_venv_path).expect("workspace .venv should exist");
-        assert!(!metadata.file_type().is_symlink());
-        assert!(venv_exists(&workspace_venv_path));
-    }
-
-    #[test]
-    fn test_create_venv_reuses_existing_functional_symlink_without_symlink_flag() {
-        let (_temp_dir, workspace_path) = create_test_workspace();
-        let (_mirror_temp_dir, mirror_path) = create_test_workspace();
-
-        // A workspace previously set up with `--symlink`: .venv is a real,
-        // functional venv living in the mirror, symlinked into the workspace.
-        let mirror_venv_path = mirror_path.join(".venv");
-        let bin_dir = get_venv_bin_dir(&mirror_venv_path);
-        fs::create_dir_all(&bin_dir).expect("Failed to create mirror venv structure");
-        fs::write(get_venv_python_path(&mirror_venv_path), "")
-            .expect("Failed to create python file");
-        let workspace_venv_path = workspace_path.join(".venv");
-        std::os::unix::fs::symlink(&mirror_venv_path, &workspace_venv_path)
-            .expect("Failed to create symlink fixture");
-
-        // Plain `cim install pip` (force=false, symlink=false) must reuse the
-        // existing symlink rather than erroring just because --symlink
-        // wasn't passed on this particular invocation -- what's already on
-        // disk decides, not the flag.
-        let manager = VenvManager::new(workspace_path.clone(), mirror_path.clone());
-        let result = manager.create_venv(false, false);
-
-        assert!(result.is_ok(), "expected success, got: {:?}", result);
-        let metadata =
-            fs::symlink_metadata(&workspace_venv_path).expect("workspace .venv should exist");
-        assert!(
-            metadata.file_type().is_symlink(),
-            "existing symlink should be left in place, not converted"
-        );
-    }
-
-    #[test]
-    fn test_create_venv_force_without_symlink_converts_existing_symlink_to_local() {
-        let (_temp_dir, workspace_path) = create_test_workspace();
-        let (_mirror_temp_dir, mirror_path) = create_test_workspace();
-
-        let mirror_venv_path = mirror_path.join(".venv");
-        fs::create_dir_all(&mirror_venv_path).expect("Failed to create mirror venv dir");
-        let workspace_venv_path = workspace_path.join(".venv");
-        std::os::unix::fs::symlink(&mirror_venv_path, &workspace_venv_path)
-            .expect("Failed to create symlink fixture");
-
-        // --force without --symlink is the explicit "switch to local" signal.
-        let manager = VenvManager::new(workspace_path.clone(), mirror_path.clone());
-        let result = manager.create_venv(true, false);
-
-        assert!(result.is_ok(), "expected success, got: {:?}", result);
-        let metadata =
-            fs::symlink_metadata(&workspace_venv_path).expect("workspace .venv should exist");
-        assert!(
-            !metadata.file_type().is_symlink(),
-            "--force without --symlink should replace the symlink with a local venv"
-        );
+        assert!(error.to_string().contains("different shared environment"));
+        assert_eq!(fs::read_link(&workspace_venv).unwrap(), unexpected_target);
     }
 
     #[test]
@@ -2995,31 +5552,29 @@ mod tests {
         let (_temp_dir, workspace_path) = create_test_workspace();
         let venv_dir = workspace_path.join(".venv");
 
-        // Test venv detection with non-existent venv
-        assert!(!venv_exists(&venv_dir));
+        assert!(!dsdk_cli::workspace::venv_dir_is_functional(&venv_dir));
 
-        // Test venv detection with partial venv structure
         fs::create_dir_all(&venv_dir).expect("Failed to create .venv");
-        assert!(!venv_exists(&venv_dir)); // Still false, no python3
+        assert!(!dsdk_cli::workspace::venv_dir_is_functional(&venv_dir));
 
-        // Test venv detection with complete structure
         let bin_dir = get_venv_bin_dir(&venv_dir);
         fs::create_dir_all(&bin_dir).expect("Failed to create bin dir");
         let python_exe = get_venv_python_path(&venv_dir);
         fs::write(&python_exe, "").expect("Failed to create python");
-        assert!(venv_exists(&venv_dir)); // Now true
+        assert!(dsdk_cli::workspace::venv_dir_is_functional(&venv_dir));
     }
 
     #[test]
-    fn test_venv_python_has_virtual_env_set() {
+    fn test_created_venv_python_has_virtual_env_set() {
         let (_temp_dir, workspace_path) = create_test_workspace();
+        let backend =
+            ResolvedPythonBackend::resolve(config::PythonBackend::Pip, None, Some(&workspace_path))
+                .unwrap();
 
-        run_python_venv_creation(&workspace_path, None, None)
+        backend
+            .create_venv(&workspace_path)
             .expect("Failed to create virtual environment");
 
-        // Under venv, prefix refers to the venv prefix. The base_prefix
-        // does not change, and always points to the base Python installation
-        // https://docs.python.org/3/library/sys.html#sys.base_prefix
         let venv_python = get_venv_python_path(&workspace_path);
         let output = std::process::Command::new(&venv_python)
             .args(["-c", "import sys; assert sys.prefix != sys.base_prefix"])
@@ -3029,36 +5584,54 @@ mod tests {
         assert!(output.status.success());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_repair_venv_in_place_fixes_dangling_interpreter() {
+    fn test_planned_in_place_repair_fixes_dangling_interpreter() {
         let (_temp_dir, workspace_path) = create_test_workspace();
         let venv_dir = workspace_path.join(".venv");
-        run_python_venv_creation(&venv_dir, None, None)
-            .expect("Failed to create virtual environment");
+        let (backend, plan) = build_python_environment_plan(
+            PythonEnvironmentScope::Mirror,
+            venv_dir.clone(),
+            None,
+            config::PythonBackend::Pip,
+            &[],
+            DependencyPlan::default(),
+            Some(&workspace_path),
+        )
+        .unwrap();
+        update_direct_environment(
+            &backend,
+            &plan,
+            &[],
+            &workspace_path,
+            None,
+            false,
+            || Ok(()),
+        )
+        .unwrap();
+        let preserved_marker = venv_dir.join("preserved");
+        fs::write(&preserved_marker, "installed packages remain").unwrap();
 
-        // Simulate the common breakage: the venv's interpreter symlink
-        // points at a python installation that no longer exists (e.g. after
-        // a system Python upgrade/removal), while everything else about the
-        // venv (site-packages, pyvenv.cfg) is untouched.
         let python_exe = get_venv_python_path(&venv_dir);
         fs::remove_file(&python_exe).expect("Failed to remove interpreter");
         std::os::unix::fs::symlink("/nonexistent/python3", &python_exe)
             .expect("Failed to create dangling symlink fixture");
-        assert!(!venv_exists(&venv_dir), "fixture should look broken");
+        assert_eq!(
+            inspect_existing_environment(&plan, false).unwrap(),
+            ExistingEnvironmentDisposition::MissingOrBroken
+        );
 
-        let repaired = repair_venv_in_place(&venv_dir).expect("repair should not error");
-        assert!(repaired, "expected in-place repair to succeed");
+        assert!(try_in_place_pip_repair_with_plan(
+            &venv_dir, &backend, &plan
+        ));
+        assert_eq!(
+            fs::read_to_string(preserved_marker).unwrap(),
+            "installed packages remain"
+        );
         assert!(dsdk_cli::workspace::venv_is_deeply_functional(&venv_dir));
-    }
-
-    #[test]
-    fn test_repair_venv_in_place_already_healthy_is_a_noop() {
-        let (_temp_dir, workspace_path) = create_test_workspace();
-        let venv_dir = workspace_path.join(".venv");
-        run_python_venv_creation(&venv_dir, None, None)
-            .expect("Failed to create virtual environment");
-
-        let repaired = repair_venv_in_place(&venv_dir).expect("repair should not error");
-        assert!(repaired);
+        assert_eq!(
+            inspect_existing_environment(&plan, false).unwrap(),
+            ExistingEnvironmentDisposition::LegacyCompatible
+        );
     }
 }

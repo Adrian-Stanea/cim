@@ -244,3 +244,114 @@ fn update_rejects_conflicting_user_python_version_file() {
         "3.14\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn install_os_deps_and_toolchains_preserve_conflicting_user_python_version_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let (workspace, home, output) =
+        init_workspace(temp.path(), "gits: []\ndirenv:\n  used: false\n");
+    assert_success(&output);
+
+    fs::write(
+        workspace.join("sdk.yml"),
+        "gits: []\npython:\n  version: '3.13'\ndirenv:\n  used: false\n",
+    )
+    .unwrap();
+    let version_file = workspace.join(".python-version");
+    fs::write(&version_file, "3.14\n").unwrap();
+    let marker_before = fs::read(workspace.join(".workspace")).unwrap();
+
+    let package_manager = temp.path().join("fake-package-manager");
+    fs::write(&package_manager, "#!/bin/sh\n: > \"$0.ran\"\n").unwrap();
+    fs::set_permissions(&package_manager, fs::Permissions::from_mode(0o755)).unwrap();
+    let package_marker = PathBuf::from(format!("{}.ran", package_manager.display()));
+    let os_release = fs::read_to_string("/etc/os-release").unwrap();
+    let distro = os_release
+        .lines()
+        .find_map(|line| line.strip_prefix("ID="))
+        .unwrap()
+        .trim_matches('"');
+    fs::write(
+        workspace.join("os-dependencies.yml"),
+        format!(
+            "linux:\n  {distro}:\n    command: '{}'\n    packages: []\n",
+            package_manager.display()
+        ),
+    )
+    .unwrap();
+
+    let os_deps = run_cim(
+        &["install", "os-deps", "--yes", "--no-sudo"],
+        Some(&workspace),
+        &home,
+    );
+    assert_success(&os_deps);
+    assert!(package_marker.exists(), "fake package manager was not run");
+    assert_eq!(
+        fs::read_to_string(&version_file).unwrap(),
+        "3.14\n",
+        "os-deps must not reconcile .python-version"
+    );
+    assert_eq!(
+        fs::read(workspace.join(".workspace")).unwrap(),
+        marker_before,
+        "os-deps must not change workspace ownership state"
+    );
+
+    let toolchains = run_cim(&["install", "toolchains"], Some(&workspace), &home);
+    assert_success(&toolchains);
+    assert_eq!(
+        fs::read_to_string(&version_file).unwrap(),
+        "3.14\n",
+        "toolchains must not reconcile .python-version"
+    );
+    assert_eq!(
+        fs::read(workspace.join(".workspace")).unwrap(),
+        marker_before,
+        "toolchains must not change workspace ownership state"
+    );
+}
+
+#[test]
+fn init_accepts_explicit_pip_and_uv_backend_policies() {
+    for (index, backend) in ["pip", "uv"].into_iter().enumerate() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join(format!("workspace-{index}"));
+        let source = temp.path().join("manifests");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        write_target(
+            &source,
+            "test",
+            &format!("gits: []\npython:\n  version: '3.13'\n  backend: {backend}\n"),
+        );
+
+        let output = run_cim(
+            &[
+                "init",
+                "-t",
+                "test",
+                "-s",
+                source.to_str().unwrap(),
+                "-w",
+                workspace.to_str().unwrap(),
+                "--no-mirror",
+                "--yes",
+            ],
+            None,
+            &home,
+        );
+
+        assert_success(&output);
+        assert_eq!(
+            fs::read_to_string(workspace.join(".python-version")).unwrap(),
+            "3.13\n"
+        );
+        assert!(fs::read_to_string(workspace.join("sdk.yml"))
+            .unwrap()
+            .contains(&format!("backend: {backend}")));
+    }
+}

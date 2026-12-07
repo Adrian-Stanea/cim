@@ -68,6 +68,7 @@ pub(crate) fn handle_docs_command(docs_command: &DocsCommand) {
         &workspace_path,
         sdk_config.direnv(),
         sdk_config.python_version(),
+        sdk_config.python_backend().unwrap_or_default(),
     ) {
         messages::error(&format!(
             "Error setting up documentation dependencies: {}",
@@ -80,10 +81,8 @@ pub(crate) fn handle_docs_command(docs_command: &DocsCommand) {
     // Load user config (optional - will gracefully handle missing config)
     let user_config = config::UserConfig::load().ok().flatten();
 
-    let mut doc_manager = doc_manager::DocManager::new(workspace_path);
-    if let Some(direnv_cfg) = sdk_config.direnv() {
-        doc_manager = doc_manager.with_venv_dir_name(direnv_cfg.venv_path_or_default().to_string());
-    }
+    let doc_manager = doc_manager::DocManager::new(workspace_path)
+        .with_venv_dir_name(crate::install_cmd::DOCS_VENV_PATH.to_string());
 
     match docs_command {
         DocsCommand::Create {
@@ -919,6 +918,7 @@ pub(crate) fn install_pip_packages_if_available(
                 reqs,
                 false,
                 sdk_config.python_version(),
+                sdk_config.python_backend().unwrap_or_default(),
                 None,
             )?;
         }
@@ -937,10 +937,15 @@ pub(crate) fn install_pip_packages_if_available(
             mirror_path,
             direnv_cfg: sdk_config.direnv(),
             python_version: sdk_config.python_version(),
+            python_backend: sdk_config.python_backend().unwrap_or_default(),
             cert_validation: None, // not exposed via `cim init` yet
         },
     ) {
         Ok(true) => {
+            dsdk_cli::workspace::update_workspace_marker_python_profile_override(
+                workspace_path,
+                None,
+            )?;
             messages::success("Python packages installation completed");
         }
         Ok(false) => {
@@ -1986,6 +1991,8 @@ pub(crate) struct FilteredSdkConfig {
     pub(crate) build_folder: Option<String>,
     pub(crate) envsetup: Option<config::SdkTarget>,
     pub(crate) test: Option<config::SdkTarget>,
+    pub(crate) direnv: Option<config::DirenvConfig>,
+    pub(crate) python: Option<config::PythonConfig>,
 }
 
 impl config::SdkConfigCore for FilteredSdkConfig {
@@ -2046,7 +2053,11 @@ impl config::SdkConfigCore for FilteredSdkConfig {
     }
 
     fn direnv(&self) -> Option<&config::DirenvConfig> {
-        None
+        self.direnv.as_ref()
+    }
+
+    fn python(&self) -> Option<&config::PythonConfig> {
+        self.python.as_ref()
     }
 }
 
@@ -2271,6 +2282,8 @@ pub(crate) fn create_filtered_sdk_config<T: config::SdkConfigCore>(
         build_folder: sdk_config.build_folder().clone(),
         envsetup: sdk_config.envsetup().clone(),
         test: sdk_config.test().clone(),
+        direnv: sdk_config.direnv().cloned(),
+        python: sdk_config.python().cloned(),
     }
 }
 

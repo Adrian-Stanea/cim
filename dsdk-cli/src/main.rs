@@ -14,6 +14,7 @@ mod cli;
 mod init_cmd;
 mod install_cmd;
 mod makefile;
+pub mod python_env;
 mod release_cmd;
 mod update_cmd;
 mod utils_cmd;

@@ -695,7 +695,12 @@ impl DocManager {
         messages::status("Press Ctrl+C to stop the server");
 
         // Get command and environment setup for virtual environment support
-        let (python_cmd, env_vars) = self.get_python_command("python3");
+        let python = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        };
+        let (python_cmd, env_vars) = self.get_python_command(python);
 
         let mut command = std::process::Command::new(&python_cmd);
         command

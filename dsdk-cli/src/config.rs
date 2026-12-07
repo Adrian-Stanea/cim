@@ -354,10 +354,41 @@ impl DirenvConfig {
 /// `version` is a workspace pin, not a compatibility range. Projects that need
 /// to publish a supported range should keep that in their Python packaging
 /// metadata and use this field to select the interpreter for the workspace.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+///
+/// `backend` controls whether virtual environments and package installation
+/// use uv, pip, or automatic detection. It defaults to automatic detection
+/// when omitted.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct PythonConfig {
     #[serde(deserialize_with = "deserialize_python_version")]
     pub version: String,
+    #[serde(default)]
+    pub backend: PythonBackend,
+}
+
+impl PythonConfig {
+    /// Return the normalized exact Python version pin.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Return the configured Python environment backend policy.
+    pub fn backend(&self) -> PythonBackend {
+        self.backend
+    }
+}
+
+/// Backend policy for Python virtual environments and package installation.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum PythonBackend {
+    /// Select the available backend automatically.
+    #[default]
+    Auto,
+    /// Use Python's standard `venv` and `pip` tooling.
+    Pip,
+    /// Use uv for virtual environments and package installation.
+    Uv,
 }
 
 fn deserialize_python_version<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -470,6 +501,9 @@ pub trait SdkConfigCore {
     fn help(&self) -> &Option<SdkTarget>;
     fn variables(&self) -> &Option<HashMap<String, String>>;
     fn direnv(&self) -> Option<&DirenvConfig>;
+    fn python(&self) -> Option<&PythonConfig> {
+        None
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
@@ -1141,9 +1175,19 @@ pub struct SdkConfig {
 }
 
 impl SdkConfig {
+    /// Workspace Python configuration, when the target declares one.
+    pub fn python_config(&self) -> Option<&PythonConfig> {
+        self.python.as_ref()
+    }
+
     /// Effective concrete Python request, when the target declares one.
     pub fn python_version(&self) -> Option<&str> {
-        self.python.as_ref().map(|cfg| cfg.version.as_str())
+        self.python_config().map(PythonConfig::version)
+    }
+
+    /// Python backend policy, when the target declares Python configuration.
+    pub fn python_backend(&self) -> Option<PythonBackend> {
+        self.python_config().map(PythonConfig::backend)
     }
 }
 
@@ -1237,6 +1281,10 @@ impl SdkConfigCore for SdkConfig {
 
     fn direnv(&self) -> Option<&DirenvConfig> {
         self.direnv.as_ref()
+    }
+
+    fn python(&self) -> Option<&PythonConfig> {
+        self.python.as_ref()
     }
 }
 
@@ -2366,6 +2414,58 @@ gits:
                 "{pin:?} should not be accepted as an exact Python pin"
             );
         }
+    }
+
+    #[test]
+    fn test_python_backend_accepts_supported_policies() {
+        for (yaml, expected) in [
+            ("auto", PythonBackend::Auto),
+            ("pip", PythonBackend::Pip),
+            ("uv", PythonBackend::Uv),
+        ] {
+            let config: SdkConfig = noyalib::from_str(&format!(
+                "gits: []\npython:\n  version: '3.13'\n  backend: {yaml}\n"
+            ))
+            .expect("Python backend should parse");
+
+            assert_eq!(config.python_backend(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_python_backend_defaults_to_auto() {
+        let config: SdkConfig = noyalib::from_str("gits: []\npython:\n  version: '3.13'\n")
+            .expect("Python config should use the default backend");
+
+        assert_eq!(config.python_backend(), Some(PythonBackend::Auto));
+        assert_eq!(PythonBackend::default(), PythonBackend::Auto);
+        assert_eq!(PythonConfig::default().backend(), PythonBackend::Auto);
+    }
+
+    #[test]
+    fn test_python_backend_rejects_invalid_policy() {
+        for backend in ["conda", "AUTO", "pipx"] {
+            let err = noyalib::from_str::<SdkConfig>(&format!(
+                "gits: []\npython:\n  version: '3.13'\n  backend: {backend}\n"
+            ))
+            .expect_err("unsupported Python backend should fail");
+
+            assert!(
+                err.to_string().contains(backend),
+                "unexpected error for {backend:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_python_config_requires_version_when_backend_is_present() {
+        let err = noyalib::from_str::<SdkConfig>("gits: []\npython:\n  backend: uv\n")
+            .expect_err("Python configuration should require a version");
+
+        assert!(
+            err.to_string().contains("version"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

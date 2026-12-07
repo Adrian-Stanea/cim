@@ -14,6 +14,7 @@ use dsdk_cli::workspace::{
     load_config_with_extends, require_workspace_config, WorkspaceMarker, WORKSPACE_MARKER_FILE,
 };
 use dsdk_cli::{config, messages, vscode_tasks_manager};
+use std::path::Path;
 
 const WORKSPACE_VARIABLE: &str = "WORKSPACE := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))";
 
@@ -319,6 +320,53 @@ fn emit_git_venv_vars<T: config::SdkConfigCore>(makefile: &mut String, sdk_confi
     makefile.push('\n');
 }
 
+fn emit_workspace_python_vars<T: config::SdkConfigCore>(makefile: &mut String, sdk_config: &T) {
+    let user_vars = sdk_config.variables().as_ref();
+    let is_user_defined =
+        |name: &str| user_vars.is_some_and(|variables| variables.contains_key(name));
+    let venv = sdk_config
+        .direnv()
+        .map(|config| config.venv_path_or_default())
+        .unwrap_or(".venv");
+    let venv_path = Path::new(venv);
+    let venv_value = if venv_path.is_absolute() {
+        venv_path.to_string_lossy().into_owned()
+    } else {
+        format!("$(WORKSPACE)/{}", venv_path.to_string_lossy())
+    };
+    let python_executable = if cfg!(windows) {
+        "Scripts/python.exe"
+    } else {
+        "bin/python3"
+    };
+
+    let assignments = [
+        ("WORKSPACE_VENV", Some(venv_value)),
+        (
+            "WORKSPACE_PYTHON",
+            Some(format!("$(WORKSPACE_VENV)/{}", python_executable)),
+        ),
+        (
+            "WORKSPACE_PYTHON_VERSION",
+            sdk_config
+                .python()
+                .map(|python| python.version().to_string()),
+        ),
+    ];
+    let emitted: Vec<_> = assignments
+        .into_iter()
+        .filter(|(name, value)| value.is_some() && !is_user_defined(name))
+        .map(|(name, value)| format!("{} ?= {}\n", name, value.unwrap()))
+        .collect();
+    if !emitted.is_empty() {
+        makefile.push_str("# Auto-generated workspace Python variables\n");
+        for assignment in emitted {
+            makefile.push_str(&assignment);
+        }
+        makefile.push('\n');
+    }
+}
+
 /// Emit manifest variables as `?=` assignments so host env vars override them.
 fn emit_manifest_variables<T: config::SdkConfigCore>(makefile: &mut String, sdk_config: &T) {
     let vars: std::collections::HashMap<String, String> =
@@ -361,6 +409,7 @@ fn emit_workspace_and_manifest_vars<T: config::SdkConfigCore>(
 
     emit_git_dir_vars(makefile, sdk_config);
     emit_git_venv_vars(makefile, sdk_config);
+    emit_workspace_python_vars(makefile, sdk_config);
     emit_manifest_variables(makefile, sdk_config);
 }
 
@@ -1013,6 +1062,57 @@ mod tests {
         );
         assert!(makefile.contains(".PHONY: all"));
         assert!(makefile.contains("all:"));
+    }
+
+    #[test]
+    fn test_generate_makefile_content_emits_workspace_python_variables() {
+        let config = config::SdkConfig {
+            gits: vec![],
+            direnv: Some(config::DirenvConfig {
+                used: true,
+                venv_path: Some("tooling/.venv".to_string()),
+            }),
+            python: Some(config::PythonConfig {
+                version: "3.13".to_string(),
+                backend: config::PythonBackend::Uv,
+            }),
+            ..Default::default()
+        };
+
+        let makefile = generate_makefile_content(&config, false, None);
+
+        assert!(makefile.contains("WORKSPACE_VENV ?= $(WORKSPACE)/tooling/.venv"));
+        let python = if cfg!(windows) {
+            "Scripts/python.exe"
+        } else {
+            "bin/python3"
+        };
+        assert!(makefile.contains(&format!("WORKSPACE_PYTHON ?= $(WORKSPACE_VENV)/{}", python)));
+        assert!(makefile.contains("WORKSPACE_PYTHON_VERSION ?= 3.13"));
+    }
+
+    #[test]
+    fn test_generate_makefile_content_preserves_user_python_variables() {
+        let config = config::SdkConfig {
+            gits: vec![],
+            python: Some(config::PythonConfig {
+                version: "3.13".to_string(),
+                backend: config::PythonBackend::Auto,
+            }),
+            variables: Some(std::collections::HashMap::from([
+                ("WORKSPACE_VENV".to_string(), "/custom/venv".to_string()),
+                ("WORKSPACE_PYTHON".to_string(), "/custom/python".to_string()),
+                ("WORKSPACE_PYTHON_VERSION".to_string(), "3.14".to_string()),
+            ])),
+            ..Default::default()
+        };
+
+        let makefile = generate_makefile_content(&config, false, None);
+
+        assert!(!makefile.contains("# Auto-generated workspace Python variables"));
+        assert!(makefile.contains("WORKSPACE_VENV ?= /custom/venv"));
+        assert!(makefile.contains("WORKSPACE_PYTHON ?= /custom/python"));
+        assert!(makefile.contains("WORKSPACE_PYTHON_VERSION ?= 3.14"));
     }
 
     #[test]

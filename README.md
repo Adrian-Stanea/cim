@@ -679,18 +679,32 @@ per-repository venvs:
 ```yaml
 python:
   version: "3.13"
+  backend: auto
 ```
 
-The value must be `major.minor` or `major.minor.patch`. CIM writes the
-effective pin to `.python-version`. If
-[`uv`](https://docs.astral.sh/uv/) is available, it may provision the
-requested interpreter; without `uv`, a matching installed interpreter is
-required. CIM never silently falls back to another host Python.
+`version` must be `major.minor` or `major.minor.patch`. CIM writes the
+effective pin to `.python-version` and records the generated value. If the
+file is later changed externally, CIM preserves it and reports a conflict.
+Legacy ownership markers without that recorded value require the existing
+file to be preserved or removed explicitly before CIM can resume managing it.
 
-An existing venv is reused only when it satisfies the pin. A version mismatch
-fails and requires `--force` to replace the venv. Without `python.version`,
-the existing host-Python behavior is unchanged. A pinned `direnv:` setup also
-does not create a venv from an unqualified `python3`.
+`backend` is optional and accepts:
+
+| Value | Interpreter and installer |
+| --- | --- |
+| `auto` | Use `uv` when available, otherwise stdlib `venv` and pip. This is the default. |
+| `pip` | Require a matching installed interpreter and use stdlib `venv`/pip. Never use `uv`. |
+| `uv` | Require `uv` for interpreter selection and package installation. Never fall back to pip. |
+
+In `auto` and `uv` mode, uv may provision the requested interpreter. CIM
+verifies the actual interpreter version before creating the venv and never
+silently selects a different Python.
+
+An existing venv is reused only when its runtime, backend, profile selection,
+and dependency inputs satisfy the resolved environment state. A runtime or
+dependency identity mismatch requires `--force`. Without `python.version`,
+the existing host-Python and legacy shared-venv behavior is unchanged. A
+pinned `direnv:` setup never creates a venv from an unqualified `python3`.
 
 `python.version` is a concrete interpreter selection. Compatibility ranges
 such as `requires-python` and dependency locks remain owned by the project's
@@ -709,10 +723,37 @@ installed in a venv it was never actually installed into. `--refresh` avoids
 that at the cost of a bit of extra network/index-lookup time on every
 `cim install pip`.
 
+All selected packages and requirements from the primary target and every
+`extends:` ancestor are validated first, then passed to the resolver in one
+installation transaction. `--force` recreates the venv once, rather than once
+per inherited dependency file.
+
 With `--symlink`, the workspace venv lives in the mirror. Unpinned targets
-use `<mirror>/.venv`; pinned targets use a version-specific path below
-`<mirror>/.venvs/`. If a shared venv breaks, avoid `--force`, which rebuilds
-only the current workspace's packages, and use `--repair` instead:
+continue to use `<mirror>/.venv`. Pinned targets use a versioned
+content-identity path below `<mirror>/.venvs/`, so different platforms,
+backends, Python runtimes, profiles, or dependency inputs do not share the same
+environment. The identity is an environment-isolation key, not a reproducible
+package lock: unpinned package indexes can still resolve differently later.
+
+Destructive replacement is transactional. CIM retains the previous
+environment, creates and installs the replacement at its final path (so venv
+activation and console-script paths are valid), validates it, and only then
+removes the retained environment. A failed install restores the previous
+environment before returning. A symlink identity change is never automatic;
+use `--force --symlink` to switch it explicitly.
+
+The generated Makefile exposes the workspace environment as
+`WORKSPACE_VENV`, `WORKSPACE_PYTHON`, and, when pinned,
+`WORKSPACE_PYTHON_VERSION`. User variables with those names take precedence.
+Per-repository environments continue to use generated `<NAME>_VENV`
+variables.
+
+Documentation commands use a dedicated `<workspace>/.cim/docs/.venv`. They
+select the `docs` profile from each dependency file when available, otherwise
+that file's default. This keeps documentation tools from changing the active
+workspace development environment.
+
+If a shared venv breaks, use `--repair`:
 
 ```bash
 cim install pip --repair
@@ -721,26 +762,28 @@ cim install pip --repair
 `--repair` targets only the shared venv selected by the current manifest, not
 per-git venvs. It proceeds in up to three steps:
 
-1. **Health check.** The venv is considered healthy if its directory and
-   interpreter file (`bin/python3`, or `Scripts\python.exe` on Windows) exist
-   *and* that interpreter actually runs (`python3 -c "import sys"` exits
-   successfully). If so, `--repair` reports it as already healthy and exits
-   without changing anything:
+1. **Health and identity check.** The workspace symlink must point at the
+   environment required by the current manifest. Its interpreter, runtime,
+   backend, profiles, and dependency state must match. If so, `--repair`
+   reports it as healthy and exits without changing anything:
 
    ```text
    ✓ Shared virtual environment at /home/user/tmp/mirror/.venv is already healthy.
    ```
 
 2. **Non-destructive in-place repair.** If the health check fails, cim
-   assumes the most common cause: the venv's interpreter is a symlink into
-   whatever Python installation created it, and that installation was later
-   upgraded, moved, or removed, leaving a dangling symlink even though
-   `pyvenv.cfg` and `site-packages` are otherwise intact. CIM repoints the
-   interpreter at the requested Python, updates `pyvenv.cfg`, and restores
-   `pip` without changing installed third-party packages.
-3. **Full rebuild (last resort).** CIM recreates the shared venv and reinstalls
-   only the current workspace's profiles. Other workspaces sharing that venv
-   must run `cim install pip` again to restore their packages.
+   handles the compatible case where the venv's interpreter link broke after
+   an OS/Python change. CIM repoints it at the already-resolved interpreter,
+   updates `pyvenv.cfg`, and restores pip without changing third-party
+   packages. It will not repair an environment whose Python environment
+   identity belongs to another configuration.
+3. **Full rebuild (last resort).** CIM validates the complete shared environment
+   from the current dependency plan, then restores the retained environment if
+   creation or installation fails. The active CLI profile selection is stored
+   in environment state, so repair reconstructs a previous non-default
+   `--profile`. An identity change that would repoint the workspace symlink is
+   not performed by `--repair`; use `cim install pip --symlink --force` for that
+   explicit switch.
 
 `--repair` can't be combined with
 `--force`/`--profile`/`--symlink`/`--list-profiles`/`--include-group`/
@@ -1402,7 +1445,9 @@ macos:
 Define workspace-wide Python packages, typically documentation and lint
 tooling, in profiles. These dependencies are installed into
 `<workspace>/.venv`; the interpreter is selected separately with
-`python.version` in `sdk.yml`. If no profile is specified, CIM uses `default`;
+`python.version` and `python.backend` in `sdk.yml`. Interpreter selection is
+workspace policy and is not repeated per dependency profile. If no profile is
+specified, CIM uses `default`;
 multiple profiles can be selected with `--profile`.
 
 A profile may list inline `packages:` (optionally version-pinned, e.g. `sphinx==7.2.6`) and/or `requirements:` paths to existing `requirements.txt` files, so you don't have to copy pins by hand:
