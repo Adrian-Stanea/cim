@@ -185,6 +185,18 @@ pub struct WorkspaceMarker {
     /// during init (--exclude-group option)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exclude_groups: Option<String>,
+    /// Whether `.python-version` is generated and owned by CIM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version_file_managed: Option<bool>,
+    /// Last `.python-version` value written by CIM while it owned the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version_file_managed_value: Option<String>,
+    /// Last `cim install pip --profile` selection applied by this workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_profile_override: Option<String>,
+    /// Whether `.envrc` is generated and owned by CIM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direnv_file_managed: Option<bool>,
 }
 
 /// Find the workspace root by walking up directories looking for .workspace marker
@@ -296,6 +308,10 @@ pub fn create_workspace_marker(
         match_pattern: params.match_pattern.map(|s| s.to_string()),
         include_groups: params.include_group.map(|s| s.to_string()),
         exclude_groups: params.exclude_group.map(|s| s.to_string()),
+        python_version_file_managed: None,
+        python_version_file_managed_value: None,
+        python_profile_override: None,
+        direnv_file_managed: None,
     };
 
     fs::write(&marker_path, noyalib::to_string(&marker)?)?;
@@ -335,6 +351,58 @@ pub fn update_workspace_marker_groups(
     marker.exclude_groups = exclude_groups.map(|s| s.to_string());
     fs::write(&marker_path, noyalib::to_string(&marker)?)?;
     Ok(())
+}
+
+/// Record that CIM generated `.envrc`, so later updates may safely refresh it
+/// when interpreter policy changes.
+pub fn mark_direnv_file_managed(workspace_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let marker_path = workspace_path.join(WORKSPACE_MARKER_FILE);
+    let content = fs::read_to_string(&marker_path)?;
+    let mut marker: WorkspaceMarker = noyalib::from_str(&content)?;
+    marker.direnv_file_managed = Some(true);
+    fs::write(&marker_path, noyalib::to_string(&marker)?)?;
+    Ok(())
+}
+
+/// Return whether `.envrc` is owned by CIM and can be regenerated.
+pub fn workspace_marker_manages_direnv(
+    workspace_path: &Path,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    Ok(workspace_marker_direnv_ownership(workspace_path)? == Some(true))
+}
+
+/// Return the explicit `.envrc` ownership state from the workspace marker.
+///
+/// `None` distinguishes markers written before CIM tracked file ownership from
+/// an explicit user-managed state.
+pub fn workspace_marker_direnv_ownership(
+    workspace_path: &Path,
+) -> Result<Option<bool>, Box<dyn std::error::Error>> {
+    let content = fs::read_to_string(workspace_path.join(WORKSPACE_MARKER_FILE))?;
+    let marker: WorkspaceMarker = noyalib::from_str(&content)?;
+    Ok(marker.direnv_file_managed)
+}
+
+/// Record the Python dependency profile override applied by this workspace.
+pub fn update_workspace_marker_python_profile_override(
+    workspace_path: &Path,
+    profile_override: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let marker_path = workspace_path.join(WORKSPACE_MARKER_FILE);
+    let content = fs::read_to_string(&marker_path)?;
+    let mut marker: WorkspaceMarker = noyalib::from_str(&content)?;
+    marker.python_profile_override = Some(profile_override.unwrap_or_default().trim().to_string());
+    fs::write(&marker_path, noyalib::to_string(&marker)?)?;
+    Ok(())
+}
+
+/// Return the last Python dependency profile override applied by this workspace.
+pub fn workspace_marker_python_profile_override(
+    workspace_path: &Path,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let content = fs::read_to_string(workspace_path.join(WORKSPACE_MARKER_FILE))?;
+    let marker: WorkspaceMarker = noyalib::from_str(&content)?;
+    Ok(marker.python_profile_override)
 }
 
 /// Recursively copy all files and directories from src to dst
@@ -1377,6 +1445,123 @@ pub fn load_config_with_extends(
     Ok(merged)
 }
 
+/// Write the effective Python pin where standard Python version managers can
+/// discover it. CIM records ownership in the workspace marker so removing a
+/// pin deletes only a file that CIM generated and preserves user-managed
+/// `.python-version` files.
+pub fn sync_python_version_file(
+    workspace_path: &Path,
+    python_version: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let marker_path = workspace_path.join(WORKSPACE_MARKER_FILE);
+    let marker_content = fs::read_to_string(&marker_path)?;
+    let mut marker: WorkspaceMarker = noyalib::from_str(&marker_content)?;
+    let version_file = workspace_path.join(".python-version");
+    let managed = marker.python_version_file_managed.unwrap_or(false);
+
+    match python_version {
+        Some(version) => {
+            let normalized = version.trim();
+            let previous = version_file
+                .exists()
+                .then(|| fs::read_to_string(&version_file))
+                .transpose()?;
+            if version_file.exists() && !managed {
+                let existing = previous.as_deref().unwrap_or_default();
+                if existing.trim() != normalized {
+                    return Err(format!(
+                        "{} already exists with Python '{}', but the manifest requires '{}'. \
+                         Move or remove the user-managed file before running CIM.",
+                        version_file.display(),
+                        existing.trim(),
+                        normalized
+                    )
+                    .into());
+                }
+                return Ok(());
+            }
+            if let (true, Some(managed_value)) =
+                (managed, marker.python_version_file_managed_value.as_deref())
+            {
+                if previous
+                    .as_deref()
+                    .is_some_and(|current| current.trim() != managed_value)
+                {
+                    return Err(format!(
+                        "{} was changed after CIM generated it. Preserve or remove the \
+                         user-managed replacement before running CIM.",
+                        version_file.display()
+                    )
+                    .into());
+                }
+            } else if managed && previous.is_some() {
+                return Err(format!(
+                    "{} is marked as CIM-managed but its previous generated value cannot be \
+                     verified. Preserve or remove the existing file before running CIM.",
+                    version_file.display()
+                )
+                .into());
+            }
+
+            fs::write(&version_file, format!("{}\n", normalized))
+                .map_err(|e| format!("Failed to write {}: {}", version_file.display(), e))?;
+            marker.python_version_file_managed = Some(true);
+            marker.python_version_file_managed_value = Some(normalized.to_string());
+            if let Err(e) = fs::write(&marker_path, noyalib::to_string(&marker)?) {
+                match previous {
+                    Some(previous) => {
+                        let _ = fs::write(&version_file, previous);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&version_file);
+                    }
+                }
+                return Err(e.into());
+            }
+        }
+        None if managed => {
+            if marker.python_version_file_managed_value.is_none() && version_file.exists() {
+                return Err(format!(
+                    "{} is marked as CIM-managed but its previous generated value cannot be \
+                     verified. Preserve or remove it explicitly before removing the pin.",
+                    version_file.display()
+                )
+                .into());
+            }
+            let previous = version_file
+                .exists()
+                .then(|| fs::read_to_string(&version_file))
+                .transpose()?;
+            if version_file.exists() {
+                if let Some(managed_value) = marker.python_version_file_managed_value.as_deref() {
+                    let existing = previous.as_deref().unwrap_or_default();
+                    if existing.trim() != managed_value {
+                        return Err(format!(
+                            "{} was changed after CIM generated it. Preserve or remove the \
+                             user-managed replacement before running CIM.",
+                            version_file.display()
+                        )
+                        .into());
+                    }
+                }
+                fs::remove_file(&version_file)
+                    .map_err(|e| format!("Failed to remove {}: {}", version_file.display(), e))?;
+            }
+            marker.python_version_file_managed = None;
+            marker.python_version_file_managed_value = None;
+            if let Err(error) = fs::write(&marker_path, noyalib::to_string(&marker)?) {
+                if let Some(previous) = previous {
+                    let _ = fs::write(&version_file, previous);
+                }
+                return Err(error.into());
+            }
+        }
+        None => {}
+    }
+
+    Ok(())
+}
+
 /// Recursively resolve `extends:` for a single already-loaded config,
 /// looking up ancestor files by naming convention under `dir`'s
 /// `.cim/target-overlays/` subfolder.
@@ -1676,6 +1861,26 @@ mod tests {
         (temp_dir, workspace_path)
     }
 
+    fn create_test_workspace_marker(workspace_path: &Path) {
+        let config_path = workspace_path.join(SDK_CONFIG_FILE);
+        fs::write(&config_path, "gits: []\n").unwrap();
+        create_workspace_marker(CreateWorkspaceMarkerParams {
+            workspace_path,
+            config_name: SDK_CONFIG_FILE,
+            original_config_path: &config_path,
+            mirror_path: Path::new("/tmp/test-mirror"),
+            original_identifier: Some("test"),
+            target_version: None,
+            skip_mirror: false,
+            source_path: None,
+            manifest_path: None,
+            match_pattern: None,
+            include_group: None,
+            exclude_group: None,
+        })
+        .unwrap();
+    }
+
     #[test]
     fn test_discover_dependency_files_none_present() {
         let (_temp_dir, workspace_path) = create_test_workspace();
@@ -1790,6 +1995,10 @@ mod tests {
             match_pattern: None,
             include_groups: None,
             exclude_groups: None,
+            python_version_file_managed: Some(true),
+            python_version_file_managed_value: Some("3.13".to_string()),
+            python_profile_override: Some("dev,docs".to_string()),
+            direnv_file_managed: Some(true),
         };
 
         let serialized = noyalib::to_string(&marker).expect("Failed to serialize marker");
@@ -1809,6 +2018,146 @@ mod tests {
         assert_eq!(marker.no_mirror, deserialized.no_mirror);
         assert_eq!(marker.config_source_dir, deserialized.config_source_dir);
         assert_eq!(marker.manifest_path, deserialized.manifest_path);
+        assert_eq!(
+            marker.python_version_file_managed,
+            deserialized.python_version_file_managed
+        );
+        assert_eq!(
+            marker.python_version_file_managed_value,
+            deserialized.python_version_file_managed_value
+        );
+        assert_eq!(
+            marker.python_profile_override,
+            deserialized.python_profile_override
+        );
+        assert_eq!(marker.direnv_file_managed, deserialized.direnv_file_managed);
+    }
+
+    #[test]
+    fn test_sync_python_version_file_removes_only_managed_file() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        create_test_workspace_marker(&workspace_path);
+
+        sync_python_version_file(&workspace_path, Some("3.13")).unwrap();
+        assert_eq!(
+            fs::read_to_string(workspace_path.join(".python-version")).unwrap(),
+            "3.13\n"
+        );
+
+        sync_python_version_file(&workspace_path, None).unwrap();
+        assert!(!workspace_path.join(".python-version").exists());
+    }
+
+    #[test]
+    fn test_sync_python_version_file_preserves_user_managed_file() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        create_test_workspace_marker(&workspace_path);
+        let version_file = workspace_path.join(".python-version");
+        fs::write(&version_file, "3.12\n").unwrap();
+
+        sync_python_version_file(&workspace_path, None).unwrap();
+        assert_eq!(fs::read_to_string(&version_file).unwrap(), "3.12\n");
+
+        let err = sync_python_version_file(&workspace_path, Some("3.13")).unwrap_err();
+        assert!(err.to_string().contains("user-managed"));
+    }
+
+    #[test]
+    fn test_sync_python_version_file_does_not_claim_matching_user_file() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        create_test_workspace_marker(&workspace_path);
+        let version_file = workspace_path.join(".python-version");
+        fs::write(&version_file, "3.13\n").unwrap();
+
+        sync_python_version_file(&workspace_path, Some("3.13")).unwrap();
+        sync_python_version_file(&workspace_path, None).unwrap();
+
+        assert_eq!(fs::read_to_string(version_file).unwrap(), "3.13\n");
+        assert_eq!(
+            noyalib::from_str::<WorkspaceMarker>(
+                &fs::read_to_string(workspace_path.join(WORKSPACE_MARKER_FILE)).unwrap()
+            )
+            .unwrap()
+            .python_version_file_managed,
+            None
+        );
+    }
+
+    #[test]
+    fn test_sync_python_version_file_updates_managed_pin() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        create_test_workspace_marker(&workspace_path);
+        let version_file = workspace_path.join(".python-version");
+
+        sync_python_version_file(&workspace_path, Some("3.13")).unwrap();
+        sync_python_version_file(&workspace_path, Some("3.14.2")).unwrap();
+
+        assert_eq!(fs::read_to_string(version_file).unwrap(), "3.14.2\n");
+    }
+
+    #[test]
+    fn test_sync_python_version_file_preserves_externally_replaced_managed_file() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        create_test_workspace_marker(&workspace_path);
+        let version_file = workspace_path.join(".python-version");
+
+        sync_python_version_file(&workspace_path, Some("3.13")).unwrap();
+        fs::write(&version_file, "3.14\n").unwrap();
+
+        let update_error = sync_python_version_file(&workspace_path, Some("3.13.1")).unwrap_err();
+        assert!(update_error
+            .to_string()
+            .contains("changed after CIM generated"));
+        assert_eq!(fs::read_to_string(&version_file).unwrap(), "3.14\n");
+
+        let remove_error = sync_python_version_file(&workspace_path, None).unwrap_err();
+        assert!(remove_error
+            .to_string()
+            .contains("changed after CIM generated"));
+        assert_eq!(fs::read_to_string(version_file).unwrap(), "3.14\n");
+    }
+
+    #[test]
+    fn test_sync_python_version_file_preserves_unverified_legacy_ownership() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        create_test_workspace_marker(&workspace_path);
+        let marker_path = workspace_path.join(WORKSPACE_MARKER_FILE);
+        let version_file = workspace_path.join(".python-version");
+        fs::write(&version_file, "3.13\n").unwrap();
+        let marker_content = fs::read_to_string(&marker_path).unwrap();
+        let mut marker: WorkspaceMarker = noyalib::from_str(&marker_content).unwrap();
+        marker.python_version_file_managed = Some(true);
+        marker.python_version_file_managed_value = None;
+        fs::write(&marker_path, noyalib::to_string(&marker).unwrap()).unwrap();
+
+        let initial = sync_python_version_file(&workspace_path, Some("3.13")).unwrap_err();
+        assert!(initial.to_string().contains("cannot be verified"));
+        assert_eq!(fs::read_to_string(&version_file).unwrap(), "3.13\n");
+        fs::write(&version_file, "3.14\n").unwrap();
+
+        let error = sync_python_version_file(&workspace_path, Some("3.14")).unwrap_err();
+        assert!(error.to_string().contains("cannot be verified"));
+        assert_eq!(fs::read_to_string(&version_file).unwrap(), "3.14\n");
+        let removal = sync_python_version_file(&workspace_path, None).unwrap_err();
+        assert!(removal.to_string().contains("cannot be verified"));
+    }
+
+    #[test]
+    fn test_workspace_marker_records_default_and_explicit_python_profile() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        create_test_workspace_marker(&workspace_path);
+
+        update_workspace_marker_python_profile_override(&workspace_path, Some("dev,docs")).unwrap();
+        assert_eq!(
+            workspace_marker_python_profile_override(&workspace_path).unwrap(),
+            Some("dev,docs".to_string())
+        );
+
+        update_workspace_marker_python_profile_override(&workspace_path, None).unwrap();
+        assert_eq!(
+            workspace_marker_python_profile_override(&workspace_path).unwrap(),
+            Some(String::new())
+        );
     }
 
     #[test]

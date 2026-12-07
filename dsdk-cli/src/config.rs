@@ -349,6 +349,91 @@ impl DirenvConfig {
     }
 }
 
+/// Interpreter selection for Python-backed CIM operations.
+///
+/// `version` is a workspace pin, not a compatibility range. Projects that need
+/// to publish a supported range should keep that in their Python packaging
+/// metadata and use this field to select the interpreter for the workspace.
+///
+/// `backend` controls whether virtual environments and package installation
+/// use uv, pip, or automatic detection. It defaults to automatic detection
+/// when omitted.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct PythonConfig {
+    #[serde(deserialize_with = "deserialize_python_version")]
+    pub version: String,
+    #[serde(default)]
+    pub backend: PythonBackend,
+}
+
+impl PythonConfig {
+    /// Return the normalized exact Python version pin.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Return the configured Python environment backend policy.
+    pub fn backend(&self) -> PythonBackend {
+        self.backend
+    }
+}
+
+/// Backend policy for Python virtual environments and package installation.
+#[derive(Debug, Default, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum PythonBackend {
+    /// Select the available backend automatically.
+    #[default]
+    Auto,
+    /// Use Python's standard `venv` and `pip` tooling.
+    Pip,
+    /// Use uv for virtual environments and package installation.
+    Uv,
+}
+
+fn deserialize_python_version<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let version = String::deserialize(deserializer)?;
+    let (major, minor, patch) =
+        parse_python_version_pin(&version).map_err(serde::de::Error::custom)?;
+    Ok(match patch {
+        Some(patch) => format!("{}.{}.{}", major, minor, patch),
+        None => format!("{}.{}", major, minor),
+    })
+}
+
+/// Parse a supported exact Python version pin.
+///
+/// CIM intentionally accepts only major.minor or major.minor.patch here.
+/// Version ranges describe compatibility rather than selecting one
+/// deterministic interpreter and should remain in the project's packaging
+/// metadata.
+pub fn parse_python_version_pin(pin: &str) -> Result<(u32, u32, Option<u32>), String> {
+    let parts: Vec<&str> = pin.trim().split('.').collect();
+    if !(parts.len() == 2 || parts.len() == 3) || parts.iter().any(|part| part.is_empty()) {
+        return Err(format!(
+            "Invalid Python version '{}': expected major.minor or major.minor.patch",
+            pin
+        ));
+    }
+
+    let parse_component = |component: &str| {
+        component.parse::<u32>().map_err(|_| {
+            format!(
+                "Invalid Python version '{}': expected major.minor or major.minor.patch",
+                pin
+            )
+        })
+    };
+
+    let major = parse_component(parts[0])?;
+    let minor = parse_component(parts[1])?;
+    let patch = parts.get(2).map(|part| parse_component(part)).transpose()?;
+    Ok((major, minor, patch))
+}
+
 /// Trait for SDK configurations that provide core repository and mirror information
 /// Default phases used when `phases:` is absent from sdk.yml.
 pub fn default_phases() -> Vec<String> {
@@ -416,6 +501,9 @@ pub trait SdkConfigCore {
     fn help(&self) -> &Option<SdkTarget>;
     fn variables(&self) -> &Option<HashMap<String, String>>;
     fn direnv(&self) -> Option<&DirenvConfig>;
+    fn python(&self) -> Option<&PythonConfig> {
+        None
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
@@ -1075,12 +1163,32 @@ pub struct SdkConfig {
     /// Optional direnv integration — generates .envrc and creates a Python venv.
     #[serde(default)]
     pub direnv: Option<DirenvConfig>,
+    /// Optional workspace Python interpreter pin.
+    #[serde(default)]
+    pub python: Option<PythonConfig>,
     /// Top-level targets for custom phases named in `phases:` (e.g. a
     /// `prune:` key next to `build:`), in the same forms as the standard
     /// phases. Collected from every top-level key that is not a known
     /// field; keys whose value is not a valid target are ignored.
     #[serde(flatten, default, deserialize_with = "deserialize_custom_phases")]
     pub custom_phases: HashMap<String, SdkTarget>,
+}
+
+impl SdkConfig {
+    /// Workspace Python configuration, when the target declares one.
+    pub fn python_config(&self) -> Option<&PythonConfig> {
+        self.python.as_ref()
+    }
+
+    /// Effective concrete Python request, when the target declares one.
+    pub fn python_version(&self) -> Option<&str> {
+        self.python_config().map(PythonConfig::version)
+    }
+
+    /// Python backend policy, when the target declares Python configuration.
+    pub fn python_backend(&self) -> Option<PythonBackend> {
+        self.python_config().map(PythonConfig::backend)
+    }
 }
 
 /// Collect unrecognised top-level keys as custom phase targets, silently
@@ -1173,6 +1281,10 @@ impl SdkConfigCore for SdkConfig {
 
     fn direnv(&self) -> Option<&DirenvConfig> {
         self.direnv.as_ref()
+    }
+
+    fn python(&self) -> Option<&PythonConfig> {
+        self.python.as_ref()
     }
 }
 
@@ -2267,6 +2379,117 @@ gits:
         assert_eq!(
             quote_numeric_commit_values("    commit: 20240315  # a comment\n"),
             "    commit: \"20240315\"  # a comment\n"
+        );
+    }
+
+    #[test]
+    fn test_python_version_pin_parsing_and_normalization() {
+        assert_eq!(parse_python_version_pin("3.13").unwrap(), (3, 13, None));
+        assert_eq!(
+            parse_python_version_pin(" 3.13.7 ").unwrap(),
+            (3, 13, Some(7))
+        );
+
+        let config: SdkConfig = noyalib::from_str("gits: []\npython:\n  version: ' 3.13.07 '\n")
+            .expect("Python pin should parse");
+        assert_eq!(config.python_version(), Some("3.13.7"));
+    }
+
+    #[test]
+    fn test_python_version_pin_rejects_non_exact_versions() {
+        for pin in [
+            "",
+            "3",
+            "3.13.7.1",
+            "3.13+",
+            ">=3.13",
+            "3.13.*",
+            "3.13rc1",
+            "3.13.7rc1",
+            "python3.13",
+            "3.x",
+        ] {
+            assert!(
+                parse_python_version_pin(pin).is_err(),
+                "{pin:?} should not be accepted as an exact Python pin"
+            );
+        }
+    }
+
+    #[test]
+    fn test_python_backend_accepts_supported_policies() {
+        for (yaml, expected) in [
+            ("auto", PythonBackend::Auto),
+            ("pip", PythonBackend::Pip),
+            ("uv", PythonBackend::Uv),
+        ] {
+            let config: SdkConfig = noyalib::from_str(&format!(
+                "gits: []\npython:\n  version: '3.13'\n  backend: {yaml}\n"
+            ))
+            .expect("Python backend should parse");
+
+            assert_eq!(config.python_backend(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn test_python_backend_defaults_to_auto() {
+        let config: SdkConfig = noyalib::from_str("gits: []\npython:\n  version: '3.13'\n")
+            .expect("Python config should use the default backend");
+
+        assert_eq!(config.python_backend(), Some(PythonBackend::Auto));
+        assert_eq!(PythonBackend::default(), PythonBackend::Auto);
+        assert_eq!(PythonConfig::default().backend(), PythonBackend::Auto);
+    }
+
+    #[test]
+    fn test_python_backend_rejects_invalid_policy() {
+        for backend in ["conda", "AUTO", "pipx"] {
+            let err = noyalib::from_str::<SdkConfig>(&format!(
+                "gits: []\npython:\n  version: '3.13'\n  backend: {backend}\n"
+            ))
+            .expect_err("unsupported Python backend should fail");
+
+            assert!(
+                err.to_string().contains(backend),
+                "unexpected error for {backend:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_python_config_requires_version_when_backend_is_present() {
+        let err = noyalib::from_str::<SdkConfig>("gits: []\npython:\n  backend: uv\n")
+            .expect_err("Python configuration should require a version");
+
+        assert!(
+            err.to_string().contains("version"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_python_config_preserves_unrelated_custom_phases() {
+        let config: SdkConfig = noyalib::from_str(
+            "gits: []\npython:\n  version: '3.13'\nverify:\n  commands:\n    - echo ok\n",
+        )
+        .expect("manifest should parse");
+
+        assert_eq!(config.python_version(), Some("3.13"));
+        assert!(config.custom_phases.contains_key("verify"));
+        assert!(!config.custom_phases.contains_key("python"));
+    }
+
+    #[test]
+    fn test_reserved_python_key_requires_python_config_shape() {
+        let err = noyalib::from_str::<SdkConfig>(
+            "gits: []\npython:\n  commands:\n    - echo not-a-python-config\n",
+        )
+        .expect_err("python should be reserved for interpreter selection");
+
+        assert!(
+            err.to_string().contains("version"),
+            "unexpected error: {err}"
         );
     }
 

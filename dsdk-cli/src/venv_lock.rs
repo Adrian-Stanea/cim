@@ -3,87 +3,119 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 //
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A small advisory lock guarding the one operation on a shared mirror
-//! Python virtual environment that can actually corrupt it for every
-//! workspace using that mirror: (re)creating the `.venv` directory itself,
-//! whether because it didn't exist yet or because it was found broken and
-//! is being wiped and recreated. Routine package installs into an
-//! already-functional mirror venv are intentionally left unlocked -- pip/uv
-//! installs are already expected to tolerate being run repeatedly, and
-//! gating every install would slow down the common case for no benefit.
+//! OS-advisory locking for shared mirror environment creation.
+//!
+//! The lock file is kept in the operating system's temporary directory and named from a
+//! digest of the environment path. The file remains after use, but the kernel releases
+//! its advisory lock when the RAII guard is dropped.
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-/// A lock file older than this is assumed to belong to a crashed/killed
-/// process and is stolen. Generous on purpose: (re)creating a venv involves
-/// several subprocess invocations (uv/pip, network access) and can
-/// legitimately take a while.
-const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// How long to wait for a live lock to be released before giving up.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
-
-/// RAII guard for the advisory lock at `<mirror_venv_path>.lock`. The lock
-/// file is removed when the guard is dropped.
+/// RAII guard for the advisory lock protecting a shared mirror environment.
 pub(crate) struct MirrorLock {
-    lock_path: PathBuf,
+    file: File,
 }
 
 impl MirrorLock {
-    /// Acquire the lock guarding `mirror_venv_path`. Waits up to
-    /// `ACQUIRE_TIMEOUT` for a live holder to finish; a lock file older than
-    /// `STALE_AFTER` is treated as abandoned and stolen automatically.
+    /// Acquire the lock for `mirror_venv_path`, waiting for a bounded amount of time.
     pub(crate) fn acquire(mirror_venv_path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
-        // The lock file lives next to `.venv`, not inside it -- the whole
-        // point is to guard operations that remove and recreate that
-        // directory.
-        let lock_path = lock_path_for(mirror_venv_path);
-        let deadline = SystemTime::now() + ACQUIRE_TIMEOUT;
+        Self::acquire_in(mirror_venv_path, &std::env::temp_dir(), ACQUIRE_TIMEOUT)
+    }
+
+    /// Acquire a lock for the directory entry itself rather than its resolved
+    /// symlink target. Use this for workspace-side `.venv` publication.
+    pub(crate) fn acquire_entry(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::acquire_entry_in(path, &std::env::temp_dir(), ACQUIRE_TIMEOUT)
+    }
+
+    fn acquire_in(
+        mirror_venv_path: &Path,
+        lock_dir: &Path,
+        timeout: Duration,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let lock_path = lock_path_for_in(mirror_venv_path, lock_dir);
+        Self::acquire_lock_path(lock_path, timeout)
+    }
+
+    fn acquire_entry_in(
+        path: &Path,
+        lock_dir: &Path,
+        timeout: Duration,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let lock_path = lock_entry_path_for_in(path, lock_dir);
+        Self::acquire_lock_path(lock_path, timeout)
+    }
+
+    fn acquire_lock_path(
+        lock_path: PathBuf,
+        timeout: Duration,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let lock_dir = lock_path.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(lock_dir).map_err(|error| {
+            format!(
+                "Failed to create lock directory {}: {}",
+                lock_dir.display(),
+                error
+            )
+        })?;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|error| {
+                format!(
+                    "Failed to open lock file {}: {}",
+                    lock_path.display(),
+                    error
+                )
+            })?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(Instant::now);
 
         loop {
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}\n{}", std::process::id(), now_secs());
-                    return Ok(MirrorLock { lock_path });
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(Self { file });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if lock_is_stale(&lock_path) {
-                        let _ = std::fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    if SystemTime::now() >= deadline {
+                Err(TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if now >= deadline {
                         return Err(format!(
                             "Timed out waiting for another cim process to finish updating the \
-                             shared virtual environment (lock file: {}). If no other `cim \
-                             install pip` is actually running, remove that file and retry.",
+                             shared virtual environment (lock file: {})",
                             lock_path.display()
                         )
                         .into());
                     }
-                    std::thread::sleep(POLL_INTERVAL);
+                    std::thread::sleep(std::cmp::min(POLL_INTERVAL, deadline - now));
                 }
-                Err(e) => {
+                Err(TryLockError::Error(error)) => {
                     return Err(format!(
-                        "Failed to create lock file {}: {}",
+                        "Failed to acquire lock file {}: {}",
                         lock_path.display(),
-                        e
+                        error
                     )
-                    .into())
+                    .into());
                 }
             }
         }
@@ -92,42 +124,94 @@ impl MirrorLock {
 
 impl Drop for MirrorLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.lock_path);
+        let _ = self.file.unlock();
     }
 }
 
+#[cfg(test)]
 fn lock_path_for(mirror_venv_path: &Path) -> PathBuf {
-    let mut name = mirror_venv_path
+    lock_path_for_in(mirror_venv_path, &std::env::temp_dir())
+}
+
+fn lock_path_for_in(mirror_venv_path: &Path, lock_dir: &Path) -> PathBuf {
+    let canonical = canonical_lock_path(mirror_venv_path);
+    let identity = crate::python_env::environment_path_identity(&canonical);
+    lock_dir.join(format!("cim-python-environment-{identity}.lock"))
+}
+
+fn lock_entry_path_for_in(path: &Path, lock_dir: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|current| current.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let name = absolute
         .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    name.push(".lock");
-    match mirror_venv_path.parent() {
-        Some(parent) => parent.join(&name),
-        None => PathBuf::from(&name),
+        .unwrap_or_else(|| std::ffi::OsStr::new("."));
+    let parent = absolute.parent().unwrap_or_else(|| Path::new("."));
+    let entry_path = normalize_case(canonical_lock_path(parent).join(name));
+    let identity = crate::python_env::environment_path_identity(&entry_path);
+    lock_dir.join(format!("cim-python-environment-entry-{identity}.lock"))
+}
+
+fn canonical_lock_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return normalize_case(canonical);
+    }
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|current| current.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut ancestor = absolute.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
+            let mut resolved = canonical;
+            for component in suffix.iter().rev() {
+                resolved.push(component);
+            }
+            return normalize_case(resolved);
+        }
+        let Some(name) = ancestor.file_name() else {
+            return normalize_case(normalize_path(&absolute));
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            return normalize_case(normalize_path(&absolute));
+        };
+        ancestor = parent;
     }
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
 }
 
-fn lock_is_stale(lock_path: &Path) -> bool {
-    let Ok(contents) = std::fs::read_to_string(lock_path) else {
-        // Can't read it (e.g. a race with the holder removing it) -- not
-        // stale as far as we know, the retry loop will re-check.
-        return false;
-    };
-    let Some(timestamp_line) = contents.lines().nth(1) else {
-        return false;
-    };
-    let Ok(created_secs) = timestamp_line.trim().parse::<u64>() else {
-        return false;
-    };
-    now_secs().saturating_sub(created_secs) > STALE_AFTER.as_secs()
+fn normalize_case(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().to_lowercase().replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
 }
 
 #[cfg(test)]
@@ -135,45 +219,83 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn local_temp_dir() -> TempDir {
+        TempDir::new_in(env!("CARGO_MANIFEST_DIR")).expect("test directory should be created")
+    }
+
     #[test]
-    fn test_acquire_and_release() {
-        let temp_dir = TempDir::new().unwrap();
+    fn acquire_holds_and_releases_os_lock() {
+        let temp_dir = local_temp_dir();
         let venv_path = temp_dir.path().join(".venv");
-        let lock_path = lock_path_for(&venv_path);
+        let lock_path = lock_path_for_in(&venv_path, temp_dir.path());
 
         {
-            let _lock = MirrorLock::acquire(&venv_path).unwrap();
+            let _first =
+                MirrorLock::acquire_in(&venv_path, temp_dir.path(), Duration::from_millis(50))
+                    .expect("first lock should be acquired");
             assert!(lock_path.exists());
+
+            let second =
+                MirrorLock::acquire_in(&venv_path, temp_dir.path(), Duration::from_millis(25));
+            assert!(second.is_err(), "lock contention should time out");
         }
-        assert!(!lock_path.exists(), "lock file should be removed on drop");
+
+        MirrorLock::acquire_in(&venv_path, temp_dir.path(), Duration::from_millis(50))
+            .expect("lock should be available after the guard is dropped");
     }
 
     #[test]
-    fn test_stale_lock_is_stolen() {
-        let temp_dir = TempDir::new().unwrap();
-        let venv_path = temp_dir.path().join(".venv");
-        let lock_path = lock_path_for(&venv_path);
+    fn lock_file_path_is_temporary_and_does_not_expose_environment_path() {
+        let temp_dir = local_temp_dir();
+        let first_path = temp_dir.path().join("private/workspace-one/.venv");
+        let second_path = temp_dir.path().join("private/workspace-two/.venv");
+        let first_lock = lock_path_for_in(&first_path, temp_dir.path());
+        let second_lock = lock_path_for_in(&second_path, temp_dir.path());
 
-        // Fabricate an old lock file as if left behind by a crashed process.
-        let ancient = now_secs().saturating_sub(STALE_AFTER.as_secs() + 60);
-        std::fs::write(&lock_path, format!("999999\n{}", ancient)).unwrap();
-
-        let lock = MirrorLock::acquire(&venv_path).expect("stale lock should be stolen");
-        drop(lock);
+        assert_eq!(first_lock.parent(), Some(temp_dir.path()));
+        assert_ne!(first_lock, second_lock);
+        assert!(!first_lock.to_string_lossy().contains("workspace-one"));
+        assert!(!first_lock.to_string_lossy().contains("/.venv"));
     }
 
     #[test]
-    fn test_fresh_lock_is_not_stale() {
-        let temp_dir = TempDir::new().unwrap();
-        let venv_path = temp_dir.path().join(".venv");
-        let lock_path = lock_path_for(&venv_path);
+    fn lock_file_is_named_from_path_identity() {
+        let path = Path::new("workspace/.venv");
+        let expected = format!(
+            "cim-python-environment-{}.lock",
+            crate::python_env::environment_path_identity(&canonical_lock_path(path))
+        );
 
-        // A freshly-created lock file is not stale.
-        std::fs::write(
-            &lock_path,
-            format!("{}\n{}", std::process::id(), now_secs()),
-        )
-        .unwrap();
-        assert!(!lock_is_stale(&lock_path));
+        assert_eq!(
+            lock_path_for(path)
+                .file_name()
+                .expect("lock name should exist"),
+            std::ffi::OsStr::new(&expected)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_direct_paths_share_lock_identity() {
+        let temp_dir = local_temp_dir();
+        let actual = temp_dir.path().join("actual");
+        let alias = temp_dir.path().join("alias");
+        std::fs::create_dir(&actual).unwrap();
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+
+        assert_eq!(
+            lock_path_for_in(&actual.join(".venv"), temp_dir.path()),
+            lock_path_for_in(&alias.join(".venv"), temp_dir.path())
+        );
+    }
+
+    #[test]
+    fn lexical_aliases_share_lock_identity() {
+        let temp_dir = local_temp_dir();
+
+        assert_eq!(
+            lock_path_for_in(&temp_dir.path().join("one/../.venv"), temp_dir.path()),
+            lock_path_for_in(&temp_dir.path().join(".venv"), temp_dir.path())
+        );
     }
 }

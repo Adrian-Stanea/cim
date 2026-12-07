@@ -14,6 +14,7 @@ use crate::init_cmd::{
     compile_match_regex, create_filtered_sdk_config, get_latest_commit_for_branch,
     get_latest_commit_for_branch_with_remote, is_branch_reference, list_target_versions,
     list_targets_from_source, parse_group_list, setup_direnv, source_label,
+    workspace_direnv_file_is_refreshable,
 };
 use crate::version::{print_update_notice, spawn_version_check};
 use clap::CommandFactory;
@@ -479,7 +480,7 @@ pub(crate) struct UpdateOptions<'a> {
     pub(crate) _cert_validation: Option<&'a str>,
 }
 
-pub(crate) fn handle_update_command(opts: UpdateOptions) {
+pub(crate) fn handle_update_command(opts: UpdateOptions) -> bool {
     // Start background version check so it runs concurrently with the update
     let version_check = spawn_version_check();
 
@@ -487,12 +488,19 @@ pub(crate) fn handle_update_command(opts: UpdateOptions) {
     messages::set_verbose(opts.verbose);
 
     let Ok((workspace_path, config_path)) = resolve_update_workspace() else {
-        return;
+        return false;
     };
 
     let Ok((sdk_config, user_config)) = load_update_sdk_config(&config_path, opts.verbose) else {
-        return;
+        return false;
     };
+
+    if let Err(e) =
+        dsdk_cli::workspace::sync_python_version_file(&workspace_path, sdk_config.python_version())
+    {
+        messages::error(&e.to_string());
+        return false;
+    }
 
     // Resolve the mirror directory: --mirror flag > user config > built-in default.
     let mirror_path = resolve_mirror(opts.mirror_override.as_deref());
@@ -504,7 +512,7 @@ pub(crate) fn handle_update_command(opts: UpdateOptions) {
         effective_match_pattern.as_deref(),
         opts.match_pattern.is_some(),
     ) else {
-        return;
+        return false;
     };
 
     let (include_groups, exclude_groups) = determine_group_filters(
@@ -532,6 +540,7 @@ pub(crate) fn handle_update_command(opts: UpdateOptions) {
 
     // Print any available update notice after the main work is done
     print_update_notice(version_check);
+    true
 }
 
 /// Resolve the current workspace + config paths, printing the workspace status line.
@@ -757,12 +766,31 @@ fn clear_stored_update_filters(workspace_path: &Path) {
     }
 }
 
-/// Idempotently set up direnv if configured and `.envrc` is not yet present.
+/// Idempotently create or refresh a CIM-managed `.envrc`, while preserving a
+/// user-owned file.
 fn finalize_direnv_for_update(sdk_config: &config::SdkConfig, workspace_path: &Path) {
     let Some(direnv_cfg) = sdk_config.direnv() else {
         return;
     };
-    if !direnv_cfg.used || workspace_path.join(".envrc").exists() {
+    if !direnv_cfg.used {
+        return;
+    }
+    let envrc_exists = workspace_path.join(".envrc").exists();
+    let cim_managed = if envrc_exists {
+        match workspace_direnv_file_is_refreshable(
+            workspace_path,
+            direnv_cfg.venv_path_or_default(),
+        ) {
+            Ok(refreshable) => refreshable,
+            Err(e) => {
+                messages::info(&format!("Note: could not inspect direnv ownership: {}", e));
+                return;
+            }
+        }
+    } else {
+        true
+    };
+    if envrc_exists && !cim_managed {
         return;
     }
     // `WorkspaceMarker` doesn't persist whether `cim init`/`cim install pip`
@@ -774,7 +802,12 @@ fn finalize_direnv_for_update(sdk_config: &config::SdkConfig, workspace_path: &P
     let symlink_mode = fs::symlink_metadata(&venv_path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
-    if let Err(e) = setup_direnv(workspace_path, direnv_cfg, symlink_mode) {
+    if let Err(e) = setup_direnv(
+        workspace_path,
+        direnv_cfg,
+        symlink_mode,
+        sdk_config.python_version(),
+    ) {
         messages::info(&format!("Note: direnv setup encountered an issue: {}", e));
     }
 }

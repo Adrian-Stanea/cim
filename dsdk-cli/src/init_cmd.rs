@@ -56,8 +56,20 @@ pub(crate) fn handle_docs_command(docs_command: &DocsCommand) {
         }
     };
 
+    if let Err(e) =
+        dsdk_cli::workspace::sync_python_version_file(&workspace_path, sdk_config.python_version())
+    {
+        messages::error(&e.to_string());
+        return;
+    }
+
     // Ensure documentation dependencies are available before any docs operations
-    if let Err(e) = ensure_docs_dependencies(&workspace_path, sdk_config.direnv()) {
+    if let Err(e) = ensure_docs_dependencies(
+        &workspace_path,
+        sdk_config.direnv(),
+        sdk_config.python_version(),
+        sdk_config.python_backend().unwrap_or_default(),
+    ) {
         messages::error(&format!(
             "Error setting up documentation dependencies: {}",
             e
@@ -69,10 +81,8 @@ pub(crate) fn handle_docs_command(docs_command: &DocsCommand) {
     // Load user config (optional - will gracefully handle missing config)
     let user_config = config::UserConfig::load().ok().flatten();
 
-    let mut doc_manager = doc_manager::DocManager::new(workspace_path);
-    if let Some(direnv_cfg) = sdk_config.direnv() {
-        doc_manager = doc_manager.with_venv_dir_name(direnv_cfg.venv_path_or_default().to_string());
-    }
+    let doc_manager = doc_manager::DocManager::new(workspace_path)
+        .with_venv_dir_name(crate::install_cmd::DOCS_VENV_PATH.to_string());
 
     match docs_command {
         DocsCommand::Create {
@@ -902,7 +912,15 @@ pub(crate) fn install_pip_packages_if_available(
     for git in &filtered_gits {
         if let Some(reqs) = &git.python_deps {
             messages::status("");
-            install_git_python_deps(workspace_path, &git.name, reqs, false, None)?;
+            install_git_python_deps(
+                workspace_path,
+                &git.name,
+                reqs,
+                false,
+                sdk_config.python_version(),
+                sdk_config.python_backend().unwrap_or_default(),
+                None,
+            )?;
         }
     }
 
@@ -918,10 +936,16 @@ pub(crate) fn install_pip_packages_if_available(
             profile_override: None, // use each file's own default
             mirror_path,
             direnv_cfg: sdk_config.direnv(),
+            python_version: sdk_config.python_version(),
+            python_backend: sdk_config.python_backend().unwrap_or_default(),
             cert_validation: None, // not exposed via `cim init` yet
         },
     ) {
         Ok(true) => {
+            dsdk_cli::workspace::update_workspace_marker_python_profile_override(
+                workspace_path,
+                None,
+            )?;
             messages::success("Python packages installation completed");
         }
         Ok(false) => {
@@ -959,17 +983,55 @@ pub(crate) struct InitConfig<'a> {
 
 /// Write .envrc and trust the workspace with direnv.
 ///
-/// In symlink mode, .venv points to a shared mirror venv. The generated .envrc resolves the
-/// symlink target and creates the venv at that canonical target path when needed to avoid
-/// workspace-specific shebangs in shared scripts.
-pub(crate) fn setup_direnv(
-    workspace_path: &std::path::Path,
-    direnv_cfg: &dsdk_cli::config::DirenvConfig,
-    symlink: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let venv = direnv_cfg.venv_path_or_default();
+/// In symlink mode, `.venv` points to a shared mirror environment and the
+/// generated file resolves that target. Unpinned work retains the historical
+/// behavior of creating a host-Python venv. A pinned workspace never creates
+/// one implicitly; it directs the user back to CIM's verified backend.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
 
-    let envrc_content = if symlink {
+fn render_direnv_content(
+    venv: &str,
+    symlink: bool,
+    python_version: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let venv_assignment = format!("_cim_venv={}\n", shell_quote(venv));
+    if let Some(version) = python_version {
+        let (major, minor, patch) = dsdk_cli::config::parse_python_version_pin(version)?;
+        let expected = match patch {
+            Some(patch) => format!("({}, {}, {})", major, minor, patch),
+            None => format!("({}, {})", major, minor),
+        };
+        let match_expression = match patch {
+            Some(_) => "actual == expected",
+            None => "actual[:2] == expected",
+        };
+        let activate = format!(
+            "if \"$_cim_venv/bin/python3\" -c 'import sys; actual=(sys.version_info.major, sys.version_info.minor, sys.version_info.micro); expected={expected}; raise SystemExit(0 if sys.version_info.releaselevel == \"final\" and {match_expression} else 1)' >/dev/null 2>&1 ; then\n      . \"$_cim_venv/bin/activate\"\n    else\n      echo \"CIM: $_cim_venv does not use required Python {version}; run cim install pip --force\" >&2\n    fi"
+        );
+        if symlink {
+            Ok(format!(
+                "{venv_assignment}if [ -L \"$_cim_venv\" ] ; then\n  _venv_target=\"$(readlink \"$_cim_venv\")\"\n  case \"$_venv_target\" in\n    /*) ;;\n    *) _venv_target=\"$(cd \"$(dirname \"$_cim_venv\")\" && pwd)/$_venv_target\" ;;\n  esac\n  if [ ! -d \"$_venv_target\" ] ; then\n    echo 'CIM: Python {version} environment is missing; run cim install pip --symlink' >&2\n  else\n    {activate}\n  fi\nelif [ ! -d \"$_cim_venv\" ] ; then\n  echo 'CIM: Python {version} environment is missing; run cim install pip' >&2\nelse\n  {activate}\nfi\n"
+            ))
+        } else {
+            Ok(format!(
+                "{venv_assignment}if [ ! -d \"$_cim_venv\" ] ; then\n  echo 'CIM: Python {version} environment is missing; run cim install pip' >&2\nelse\n  {activate}\nfi\n"
+            ))
+        }
+    } else if symlink {
+        Ok(format!(
+            "{venv_assignment}if [ -L \"$_cim_venv\" ] ; then\n  _venv_target=\"$(readlink \"$_cim_venv\")\"\n  case \"$_venv_target\" in\n    /*) ;;\n    *) _venv_target=\"$(cd \"$(dirname \"$_cim_venv\")\" && pwd)/$_venv_target\" ;;\n  esac\n  if [ ! -d \"$_venv_target\" ] ; then\n    python3 -m venv \"$_venv_target\"\n  fi\nelif [ ! -d \"$_cim_venv\" ] ; then\n  python3 -m venv \"$_cim_venv\"\nfi\n. \"$_cim_venv/bin/activate\"\n"
+        ))
+    } else {
+        Ok(format!(
+            "{venv_assignment}if [ ! -d \"$_cim_venv\" ] ; then\n  python3 -m venv \"$_cim_venv\"\nfi\n. \"$_cim_venv/bin/activate\"\n"
+        ))
+    }
+}
+
+fn render_legacy_direnv_content(venv: &str, symlink: bool) -> String {
+    if symlink {
         format!(
             "if [ -L \"{venv}\" ] ; then\n  _venv_target=\"$(readlink \"{venv}\")\"\n  case \"$_venv_target\" in\n    /*) ;;\n    *) _venv_target=\"$(cd \"$(dirname \"{venv}\")\" && pwd)/$_venv_target\" ;;\n  esac\n  if [ ! -d \"$_venv_target\" ] ; then\n    python3 -m venv \"$_venv_target\"\n  fi\nelif [ ! -d \"{venv}\" ] ; then\n  python3 -m venv {venv}\nfi\n. {venv}/bin/activate\n"
         )
@@ -977,8 +1039,72 @@ pub(crate) fn setup_direnv(
         format!(
             "if [ ! -d \"{venv}\" ] ; then\n  python3 -m venv {venv}\nfi\n. {venv}/bin/activate\n"
         )
-    };
-    std::fs::write(workspace_path.join(".envrc"), &envrc_content)?;
+    }
+}
+
+pub(crate) fn workspace_direnv_file_is_refreshable(
+    workspace_path: &Path,
+    venv: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    match dsdk_cli::workspace::workspace_marker_direnv_ownership(workspace_path)? {
+        Some(managed) => Ok(managed),
+        None => {
+            let current = std::fs::read_to_string(workspace_path.join(".envrc"))?;
+            Ok(current == render_legacy_direnv_content(venv, false)
+                || current == render_legacy_direnv_content(venv, true))
+        }
+    }
+}
+
+pub(crate) fn setup_direnv(
+    workspace_path: &std::path::Path,
+    direnv_cfg: &dsdk_cli::config::DirenvConfig,
+    symlink: bool,
+    python_version: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let envrc_content =
+        render_direnv_content(direnv_cfg.venv_path_or_default(), symlink, python_version)?;
+    let envrc_path = workspace_path.join(".envrc");
+    let marker_path = workspace_path.join(dsdk_cli::workspace::WORKSPACE_MARKER_FILE);
+    if envrc_path.exists() && !marker_path.exists() {
+        return Err(format!(
+            "{} already exists and is not marked as CIM-managed",
+            envrc_path.display()
+        )
+        .into());
+    }
+    if envrc_path.exists()
+        && marker_path.exists()
+        && !workspace_direnv_file_is_refreshable(workspace_path, direnv_cfg.venv_path_or_default())?
+    {
+        return Err(format!(
+            "{} is user-managed and will not be overwritten",
+            envrc_path.display()
+        )
+        .into());
+    }
+
+    let previous_envrc = envrc_path
+        .exists()
+        .then(|| std::fs::read_to_string(&envrc_path))
+        .transpose()?;
+    std::fs::write(&envrc_path, &envrc_content)?;
+    if marker_path.exists() {
+        if let Err(e) = dsdk_cli::workspace::mark_direnv_file_managed(workspace_path) {
+            let rollback_result = match previous_envrc {
+                Some(content) => std::fs::write(&envrc_path, content).map_err(|rollback| {
+                    format!("Failed to restore {}: {rollback}", envrc_path.display())
+                }),
+                None => std::fs::remove_file(&envrc_path).map_err(|rollback| {
+                    format!("Failed to remove {}: {rollback}", envrc_path.display())
+                }),
+            };
+            if let Err(rollback) = rollback_result {
+                return Err(format!("{e}; {rollback}").into());
+            }
+            return Err(e);
+        }
+    }
 
     // Trust the workspace with direnv (best-effort; direnv may not be installed yet).
     let _ = std::process::Command::new("direnv")
@@ -1669,7 +1795,12 @@ fn run_install_steps(params: InstallStepsParams<'_>) {
 fn setup_direnv_if_used(sdk_config: &config::SdkConfig, workspace_path: &Path, symlink: bool) {
     if let Some(direnv_cfg) = sdk_config.direnv() {
         if direnv_cfg.used {
-            if let Err(e) = setup_direnv(workspace_path, direnv_cfg, symlink) {
+            if let Err(e) = setup_direnv(
+                workspace_path,
+                direnv_cfg,
+                symlink,
+                sdk_config.python_version(),
+            ) {
                 messages::info(&format!("Note: direnv setup encountered an issue: {}", e));
             }
         }
@@ -1808,6 +1939,13 @@ pub(crate) fn handle_init_command(config: InitConfig) -> bool {
         std::process::exit(1);
     }
 
+    if let Err(e) =
+        dsdk_cli::workspace::sync_python_version_file(&workspace_path, sdk_config.python_version())
+    {
+        messages::error(&e.to_string());
+        return false;
+    }
+
     messages::success(&format!(
         "Workspace initialized successfully at: {}",
         workspace_path.display()
@@ -1853,6 +1991,8 @@ pub(crate) struct FilteredSdkConfig {
     pub(crate) build_folder: Option<String>,
     pub(crate) envsetup: Option<config::SdkTarget>,
     pub(crate) test: Option<config::SdkTarget>,
+    pub(crate) direnv: Option<config::DirenvConfig>,
+    pub(crate) python: Option<config::PythonConfig>,
 }
 
 impl config::SdkConfigCore for FilteredSdkConfig {
@@ -1913,7 +2053,11 @@ impl config::SdkConfigCore for FilteredSdkConfig {
     }
 
     fn direnv(&self) -> Option<&config::DirenvConfig> {
-        None
+        self.direnv.as_ref()
+    }
+
+    fn python(&self) -> Option<&config::PythonConfig> {
+        self.python.as_ref()
     }
 }
 
@@ -2138,6 +2282,8 @@ pub(crate) fn create_filtered_sdk_config<T: config::SdkConfigCore>(
         build_folder: sdk_config.build_folder().clone(),
         envsetup: sdk_config.envsetup().clone(),
         test: sdk_config.test().clone(),
+        direnv: sdk_config.direnv().cloned(),
+        python: sdk_config.python().cloned(),
     }
 }
 
@@ -2377,6 +2523,29 @@ mod tests {
         (temp_dir, workspace_path)
     }
 
+    fn write_test_workspace_marker(workspace_path: &Path, direnv_file_managed: Option<bool>) {
+        let ownership = direnv_file_managed
+            .map(|managed| format!("direnv_file_managed: {managed}\n"))
+            .unwrap_or_default();
+        fs::write(
+            workspace_path.join(".workspace"),
+            format!(
+                "workspace_version: '1'\n\
+                 created_at: '0'\n\
+                 config_file: sdk.yml\n\
+                 target: test\n\
+                 target_version: latest\n\
+                 config_sha256: test\n\
+                 mirror_path: /tmp/mirror\n\
+                 cim_version: test\n\
+                 cim_sha256: test\n\
+                 cim_commit: test\n\
+                 {ownership}"
+            ),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn test_setup_direnv_non_symlink_content() {
         let (_temp_dir, workspace_path) = create_test_workspace();
@@ -2385,13 +2554,14 @@ mod tests {
             venv_path: None,
         };
 
-        setup_direnv(&workspace_path, &direnv_cfg, false).expect("Failed to write .envrc");
+        setup_direnv(&workspace_path, &direnv_cfg, false, None).expect("Failed to write .envrc");
 
         let envrc =
             fs::read_to_string(workspace_path.join(".envrc")).expect("Failed to read .envrc");
-        assert!(envrc.contains("if [ ! -d \".venv\" ] ; then"));
-        assert!(envrc.contains("python3 -m venv .venv"));
-        assert!(envrc.contains(". .venv/bin/activate"));
+        assert!(envrc.contains("_cim_venv='.venv'"));
+        assert!(envrc.contains("if [ ! -d \"$_cim_venv\" ] ; then"));
+        assert!(envrc.contains("python3 -m venv \"$_cim_venv\""));
+        assert!(envrc.contains(". \"$_cim_venv/bin/activate\""));
         assert!(!envrc.contains("readlink"));
     }
 
@@ -2403,14 +2573,180 @@ mod tests {
             venv_path: Some(".venv".to_string()),
         };
 
-        setup_direnv(&workspace_path, &direnv_cfg, true).expect("Failed to write .envrc");
+        setup_direnv(&workspace_path, &direnv_cfg, true, None).expect("Failed to write .envrc");
 
         let envrc =
             fs::read_to_string(workspace_path.join(".envrc")).expect("Failed to read .envrc");
-        assert!(envrc.contains("if [ -L \".venv\" ] ; then"));
-        assert!(envrc.contains("readlink \".venv\""));
+        assert!(envrc.contains("if [ -L \"$_cim_venv\" ] ; then"));
+        assert!(envrc.contains("readlink \"$_cim_venv\""));
         assert!(envrc.contains("python3 -m venv \"$_venv_target\""));
-        assert!(envrc.contains(". .venv/bin/activate"));
+        assert!(envrc.contains(". \"$_cim_venv/bin/activate\""));
+    }
+
+    #[test]
+    fn test_setup_direnv_pinned_python_never_creates_host_venv() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+
+        setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13"))
+            .expect("Failed to write .envrc");
+
+        let envrc =
+            fs::read_to_string(workspace_path.join(".envrc")).expect("Failed to read .envrc");
+        assert!(envrc.contains("Python 3.13 environment is missing"));
+        assert!(envrc.contains("run cim install pip"));
+        assert!(envrc.contains("actual[:2] == expected"));
+        assert!(envrc.contains("does not use required Python 3.13"));
+        assert!(!envrc.contains("python3 -m venv"));
+        #[cfg(unix)]
+        assert!(
+            std::process::Command::new("sh")
+                .args(["-n", ".envrc"])
+                .current_dir(&workspace_path)
+                .status()
+                .expect("sh should be available")
+                .success(),
+            "generated .envrc should be valid POSIX shell"
+        );
+    }
+
+    #[test]
+    fn test_setup_direnv_preserves_unowned_existing_file() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+        let envrc_path = workspace_path.join(".envrc");
+        fs::write(&envrc_path, "user configuration\n").unwrap();
+
+        let err = setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13")).unwrap_err();
+
+        assert!(err.to_string().contains("not marked as CIM-managed"));
+        assert_eq!(
+            fs::read_to_string(envrc_path).unwrap(),
+            "user configuration\n"
+        );
+    }
+
+    #[test]
+    fn test_setup_direnv_migrates_exact_legacy_content() {
+        for symlink in [false, true] {
+            let (_temp_dir, workspace_path) = create_test_workspace();
+            let direnv_cfg = DirenvConfig {
+                used: true,
+                venv_path: None,
+            };
+            write_test_workspace_marker(&workspace_path, None);
+            let envrc_path = workspace_path.join(".envrc");
+            fs::write(&envrc_path, render_legacy_direnv_content(".venv", symlink)).unwrap();
+
+            setup_direnv(&workspace_path, &direnv_cfg, symlink, Some("3.13")).unwrap();
+
+            let envrc = fs::read_to_string(envrc_path).unwrap();
+            assert!(envrc.contains("Python 3.13 environment is missing"));
+            assert!(!envrc.contains("python3 -m venv"));
+            assert!(dsdk_cli::workspace::workspace_marker_manages_direnv(&workspace_path).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_setup_direnv_preserves_edited_legacy_content() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+        write_test_workspace_marker(&workspace_path, None);
+        let envrc_path = workspace_path.join(".envrc");
+        let mut envrc = render_legacy_direnv_content(".venv", false);
+        envrc.push_str("export USER_SETTING=1\n");
+        fs::write(&envrc_path, &envrc).unwrap();
+
+        let err = setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13")).unwrap_err();
+
+        assert!(err.to_string().contains("user-managed"));
+        assert_eq!(fs::read_to_string(envrc_path).unwrap(), envrc);
+        assert!(!dsdk_cli::workspace::workspace_marker_manages_direnv(&workspace_path).unwrap());
+    }
+
+    #[test]
+    fn test_setup_direnv_honors_explicit_unmanaged_marker() {
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+        write_test_workspace_marker(&workspace_path, Some(false));
+        let envrc_path = workspace_path.join(".envrc");
+        let envrc = render_legacy_direnv_content(".venv", false);
+        fs::write(&envrc_path, &envrc).unwrap();
+
+        let err = setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13")).unwrap_err();
+
+        assert!(err.to_string().contains("user-managed"));
+        assert_eq!(fs::read_to_string(envrc_path).unwrap(), envrc);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_setup_direnv_restores_legacy_file_when_marker_write_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+        write_test_workspace_marker(&workspace_path, None);
+        let marker_path = workspace_path.join(".workspace");
+        let envrc_path = workspace_path.join(".envrc");
+        let legacy_envrc = render_legacy_direnv_content(".venv", false);
+        fs::write(&envrc_path, &legacy_envrc).unwrap();
+        fs::set_permissions(&marker_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        let err = setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13")).unwrap_err();
+
+        assert_eq!(fs::read_to_string(envrc_path).unwrap(), legacy_envrc);
+        assert!(
+            err.to_string().contains("Permission denied"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_setup_direnv_pinned_rejects_mismatched_venv() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_temp_dir, workspace_path) = create_test_workspace();
+        let bin_dir = workspace_path.join(".venv/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_python = bin_dir.join("python3");
+        fs::write(&fake_python, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&fake_python, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(bin_dir.join("activate"), "export CIM_TEST_ACTIVATED=1\n").unwrap();
+        let direnv_cfg = DirenvConfig {
+            used: true,
+            venv_path: None,
+        };
+
+        setup_direnv(&workspace_path, &direnv_cfg, false, Some("3.13"))
+            .expect("Failed to write .envrc");
+        let output = std::process::Command::new("sh")
+            .args(["-c", ". ./.envrc; printf '%s' \"${CIM_TEST_ACTIVATED:-}\""])
+            .current_dir(&workspace_path)
+            .output()
+            .unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("does not use required Python 3.13")
+        );
     }
 
     // Test cases for the new list-targets command functionality
